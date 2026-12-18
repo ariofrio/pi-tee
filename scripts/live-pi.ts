@@ -36,7 +36,7 @@ if (nearRoute) await writeFile(entry, `
 import { writeSync } from "node:fs";
 import { createNearProvider } from ${JSON.stringify(resolve("packages/nearai/dist/index.js"))};
 export default async function(pi) {
-  const integration = createNearProvider(${direct ? '{route:"direct"}' : ""});
+  const integration = createNearProvider({route:"${direct ? "direct" : "gateway"}"});
   await integration.initializeCatalog();
   pi.registerProvider(integration.provider);
   pi.on("message_end", async event => {
