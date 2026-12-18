@@ -54,14 +54,14 @@ function cacheFor(fetch: typeof globalThis.fetch, helperDigest: string) {
 // commit's parents) are persisted locally once their own check passes: a
 // guest build verified from the attestation list, the parent matched against
 // the build provenance. A stored lookup whose check fails is removed.
-function defaultPersistentCacheDir() {
+export function defaultPersistentCacheDir() {
   const xdg = process.env.XDG_CACHE_HOME;
   return join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache"), "pi-tee", "github-metadata");
 }
 
 // Use the cache only if it is a real directory owned by this user with no
 // group or other access, so another local account cannot plant or redirect it.
-async function privateDirectory(dir: string): Promise<boolean> {
+export async function privateDirectory(dir: string): Promise<boolean> {
   const info = await lstat(dir).catch(() => undefined);
   return !!info && info.isDirectory() && (info.mode & 0o077) === 0 && (typeof process.getuid !== "function" || info.uid === process.getuid());
 }
@@ -334,7 +334,7 @@ export async function verifyPublicBuildArtifacts(options: {
 }
 
 // Best effort: a cache that cannot be written only costs future requests.
-async function persistMetadata(dir: string, entries: Map<string, Buffer>) {
+export async function persistMetadata(dir: string, entries: Map<string, Buffer>) {
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     if (!await privateDirectory(dir)) return;

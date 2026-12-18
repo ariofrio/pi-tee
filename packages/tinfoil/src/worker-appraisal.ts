@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { checkGpuAppraisal as checkGpuPolicy, rateGpuAppraisal, runNvidiaVerifier, runNrasVerifier, parsePolicy, TeeError, fetchUpstream, readBoundedBody, type SecurityPolicy, type RouteSecurity } from "pi-tee-core";
 import { GPU_POLICIES } from "./gpu-policy.js";
 import { verifyPublicBuildArtifacts } from "./public-build.js";
+import { assessGuestConfinement, guestSourceNow, type loadGuestSource } from "./guest-confinement.js";
 export { CERTIFICATE_CHAINS, REQUIRED_CLAIMS } from "pi-tee-core";
 
 /** Models admitted under public builds and the one publisher repository for each. */
@@ -30,6 +31,8 @@ export async function appraiseWorker(options: {
   attestationRelay?: "inference-gateway.tinfoil.sh";
   /** NVIDIA local verifier seam; production uses the bundled WebAssembly verifier. */
   verifyGpus?: typeof runNvidiaVerifier;
+  /** Guest source seam for the report-only isolation criteria. */
+  loadGuestSource?: typeof loadGuestSource;
 }): Promise<{ tls: string; hpke: string; security: RouteSecurity; publicBuild: {
   checkedAt: number; expiresAt: number; workloadDigest: string; platformDigest: string;
   cvmManifestDigest: string; imageDigest: string; configDigest: string; platform: "tdx" | "sev-snp"; gpus: number;
@@ -66,6 +69,12 @@ export async function appraiseWorker(options: {
     const build = await (options.verifyArtifacts ?? verifyPublicBuildArtifacts)({ raw, nonce, signal, repo, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current" });
     requireCondition(build.repo === repo && (build.platform === "tdx" || build.platform === "sev-snp"), "TEE_PUBLIC_BUILD_REJECTED");
     requireCondition(build.hostLevel === 1 || (build.hostLevel === 2 && policy.host !== "current"), "TEE_CPU_POLICY_REJECTED");
+    // Report-only and never awaited: criteria come from a guest source this
+    // process already verified, or one that finishes during GPU appraisal;
+    // otherwise they are unknown and the lookup completes in the background.
+    const guestSource = () => typeof build.cvmCommit === "string" && /^[a-f0-9]{40}$/.test(build.cvmCommit)
+      ? guestSourceNow({ commit: build.cvmCommit, fetch: options.evidenceFetch, load: options.loadGuestSource }) : undefined;
+    guestSource();
 
     // The helper authenticated both section byte strings through the CPU report.
     const devices = JSON.parse(Buffer.from(envelope.device_evidence, "base64").toString("utf8"));
@@ -82,6 +91,7 @@ export async function appraiseWorker(options: {
         await (pending ?? verifyGpus({ evidence, nonce, signal, collateralOrigin: options.nvidiaCollateralOrigin }));
       rating = rateGpuAppraisal(GPU_POLICIES, checked, evidence, nonce, count, { cpuFresh: true, completeCoverage: true, cpuHash: true });
     }
+    const isolationCriteria = assessGuestConfinement({ blobs: guestSource(), profile: build.runtimeConfig.profile });
     signal.throwIfAborted();
     const keys = JSON.parse(Buffer.from(envelope.crypto_material, "base64").toString("utf8")).items;
     const tls = keys.find((k: { id: string; format: string }) => k.id === "tls" && k.format === "https://tinfoil.sh/key/spki-fp-sha256/v1");
@@ -94,7 +104,7 @@ export async function appraiseWorker(options: {
       Date.parse(build.codeFreshness) + 7 * 86400000, Date.parse(build.platformFreshness) + 7 * 86400000);
     requireCondition(Number.isSafeInteger(expiresAt) && expiresAt > checkedAt, "TEE_PUBLIC_SESSION_REJECTED");
     return { tls: tls.data, hpke: hpke.data, security: {
-      route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: build.hostLevel, gpu: rating.gpu, egress: 2, build: 3, review: 3,
+      route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: build.hostLevel, gpu: rating.gpu, egress: 2, build: 3, review: 3, isolationCriteria,
       observed: [options.host, `${build.platform}; ${count} GPUs declared by the authenticated release.`, ...rating.observed,
         ...(build.hostLevel === 2 ? ["AMD firmware is below local floors; authenticated publisher minima and production restrictions still passed."] : []),
         "Intel OutOfDate TDX workers are unavailable under every policy: the pinned verifier rejects them during authentication.",

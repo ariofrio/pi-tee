@@ -12,6 +12,14 @@ SEV-SNP evidence (Genoa or Turin) below local floors can be H2 while preserving 
 
 Direct checks the appraised SPKI on the actual TLS 1.3 socket before credentials/ciphertext. That quote-bound key replaces WebPKI endpoint authorization. The encrypted transport sends once, rejects reconnect/resend and rechecks admission after hooks and at TLS handoff.
 
+## Isolation
+
+`/tinfoil status` reports public workers' [isolation](../security-model.md#isolation) level and each criterion C1–C9. It never affects admission or selection.
+
+The guest's `tinfoilsh/cvmimage` source commit comes from its authenticated build provenance. pi-tee fetches that commit and its file tree from GitHub's API and checks both against the commit hash; an unsigned commit cannot be rebuilt exactly from the API, so its criteria stay unknown. pi-tee then compares the files that define each criterion with the [reviewed revisions](../evidence/tinfoil/2026-11-22-guest-confinement.md). A criterion keeps its reviewed status only while all its files equal one reviewed revision. Otherwise it is unknown, and a change to a criterion that was met is reported as a possible regression. The lookup never delays a request. A request uses only a source this process has already verified, or one verified while its worker was appraised; otherwise it reports every criterion unknown while one background lookup per guest commit completes for later requests. Its parsing and hashing run in a worker thread, on at most 1 MiB and 4,096 tree entries. A failed lookup leaves the criteria unknown and is retried at most once a minute. Verified lookups are kept in memory and cached like the build chain's [GitHub metadata](../reference/commands-settings.md).
+
+A matching guest is I3. Engine network confinement (C2) and no unmeasured widening (C8) are met. Exposure (C1), the metadata channel (C5) and non-IP channels (C7) are partial. Destinations (C3), front/gateway separation (C4), key custody (C6) and the runtime control path (C9) fail as reviewed: the shim both decrypts bodies and can reach any address, so the client cannot establish its confinement independently of its code. The router remains I3 without criteria.
+
 ## Billing gateway
 
 DeepSeek and GLM can use `inference-gateway.tinfoil.sh` only when no direct worker qualifies; Gemma is excluded. Untrusted catalog/relay delivery supplies routing hints and nonce-bound evidence, never software or key authority. The same full worker appraisal establishes levels. Direct is preferred because fewer parties receive credentials/metadata.

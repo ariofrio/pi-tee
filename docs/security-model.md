@@ -38,7 +38,7 @@ X says what may leave under the contract; I says whether that limit holds if pla
 | C8 | No unmeasured input can widen C1–C7. |
 | C9 | No runtime control path, such as a container runtime API, from a network-capable process into plaintext holders after boot. |
 
-I is reported, never an admission threshold or tie-breaker; `isolation=` is not a policy setting. No route is I1 or I2 today.
+I is reported, never an admission threshold or tie-breaker; `isolation=` is not a policy setting. No route is I1 or I2 today. [Tinfoil's criteria](providers/tinfoil.md#isolation).
 
 ## Admission and selection
 
