@@ -21,6 +21,8 @@ Append `--cancel-stream` to abort after a live text delta without the full suite
 
 ## Evidence-only checks
 
+For a cross-provider sample, [run the ratings CLI](../reference/ratings.md). Its JSON distinguishes unavailable models, rejected evidence, weaker admissions and default-policy admissions. Check for incomplete discovery before using a result.
+
 Catalog/worker/attestation smokes send no inference: `npm run smoke:catalogs`, `smoke:workers`, `smoke:attestation`, and `smoke:near-gpu`. [Chutes attestation sampler](../../scripts/live-chutes-attestation.ts) requires discovery credentials without inference. Privatemode's real SDK negatives require credentials for bootstrap/key exchange, without inference:
 
 ```sh
