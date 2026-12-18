@@ -19,6 +19,7 @@ on:
       - packages/tinfoil/src/wasm-artifacts.ts
       - packages/tinfoil/src/wasm-verifiers.ts
       - packages/core/src/nvattest-*.ts
+      - packages/tinfoil/src/worker-discovery.ts
       - packages/tinfoil/src/worker-appraisal.ts
       - packages/core/src/gpu-*.ts
       - packages/tinfoil/src/gpu-*.ts
@@ -26,10 +27,12 @@ on:
       - packages/core/src/pinned-tls.ts
       - packages/core/src/transport.ts
       - packages/nearai/src/direct-channel.ts
+      - packages/nearai/src/discovery.ts
       - packages/nearai/src/direct.ts
       - packages/nearai/src/gpu.ts
       - packages/nearai/src/cpu.ts
       - packages/nearai/src/dstack.ts
+      - tests/nvidia-evidence.test.ts
       - tests/wasm-verifiers.test.ts
       - tests/pinned-tls.test.ts
       - tests/near-direct-channel.test.ts
@@ -53,6 +56,7 @@ on:
       - packages/tinfoil/src/wasm-artifacts.ts
       - packages/tinfoil/src/wasm-verifiers.ts
       - packages/core/src/nvattest-*.ts
+      - packages/tinfoil/src/worker-discovery.ts
       - packages/tinfoil/src/worker-appraisal.ts
       - packages/core/src/gpu-*.ts
       - packages/tinfoil/src/gpu-*.ts
@@ -60,10 +64,12 @@ on:
       - packages/core/src/pinned-tls.ts
       - packages/core/src/transport.ts
       - packages/nearai/src/direct-channel.ts
+      - packages/nearai/src/discovery.ts
       - packages/nearai/src/direct.ts
       - packages/nearai/src/gpu.ts
       - packages/nearai/src/cpu.ts
       - packages/nearai/src/dstack.ts
+      - tests/nvidia-evidence.test.ts
       - tests/wasm-verifiers.test.ts
       - tests/pinned-tls.test.ts
       - tests/near-direct-channel.test.ts
@@ -166,7 +172,7 @@ jobs:
           bun-version: 1.3.13
       - run: npm ci --ignore-scripts
       - run: npm run build
-      - run: node --import tsx --test tests/wasm-verifiers.test.ts tests/pinned-tls.test.ts tests/near-direct-channel.test.ts tests/near-gpu.test.ts tests/snp-report.test.ts tests/near-snp.test.ts
-      - run: bun test tests/wasm-verifiers.test.ts tests/pinned-tls.test.ts tests/near-direct-channel.test.ts tests/near-gpu.test.ts tests/snp-report.test.ts tests/near-snp.test.ts
+      - run: node --import tsx --test tests/wasm-verifiers.test.ts tests/pinned-tls.test.ts tests/near-direct-channel.test.ts tests/near-gpu.test.ts tests/snp-report.test.ts tests/near-snp.test.ts tests/nvidia-evidence.test.ts
+      - run: bun test tests/wasm-verifiers.test.ts tests/pinned-tls.test.ts tests/near-direct-channel.test.ts tests/near-gpu.test.ts tests/snp-report.test.ts tests/near-snp.test.ts tests/nvidia-evidence.test.ts
       - run: node --import tsx scripts/check-nvidia-verifier.ts --collateral
       - run: bun scripts/check-nvidia-verifier.ts --collateral

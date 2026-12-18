@@ -15,7 +15,7 @@ const layoutMode = (mode: CollateralMode): mode is RimLayoutMode => Object.hasOw
 
 // Test delivery seams only. NVIDIA's verifier must authenticate the
 // exact reference/revocation bytes. No GPU report or credentials go upstream.
-export async function collateralOracle(mode: CollateralMode) {
+export async function collateralOracle(mode: CollateralMode, fetch: typeof globalThis.fetch = globalThis.fetch) {
   let mutations = 0, deliveries = 0, failures = 0;
   const server = createServer((request, response) => {
     void (async () => {
@@ -41,7 +41,7 @@ export async function collateralOracle(mode: CollateralMode) {
         const upstream = await fetch(`https://rim.attestation.nvidia.com${request.url}`, { signal, redirect: "error" });
         if (!upstream.ok) throw Error();
         bytes = await readBoundedBody(upstream.body, 16 * 1024 * 1024, signal);
-        if (request.url!.startsWith("/v1/rim/NV_GPU_DRIVER_") && layoutMode(mode)) {
+        if (/^\/v1\/rim\/NV_GPU_(?:CC_)?DRIVER_/.test(request.url!) && layoutMode(mode)) {
           const rim = JSON.parse(Buffer.from(bytes).toString("utf8"));
           rim.rim = Buffer.from(changedLayout(mode, Buffer.from(rim.rim, "base64").toString("utf8"))).toString("base64");
           bytes = Buffer.from(JSON.stringify(rim)); mutations++;
