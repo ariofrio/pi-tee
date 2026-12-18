@@ -8,6 +8,10 @@ H1 requires `UpToDate`, a 16-byte SVN whose first components are at least `[3,1,
 
 NEAR and Chutes can rate supported fresh `OutOfDate`, below-floor or unreadable-floor evidence H2. That never relaxes signature, freshness or key binding. Tinfoil's pinned Go verifier rejects Intel `OutOfDate` under every policy before rating; a permissive H threshold cannot make that path available.
 
+For TDX, NEAR (direct, gateway and model) and Chutes use the quote's own PCK certificate chain (type 5); pi-tee does not send encrypted platform identifiers to retrieve a PCK. Both use [cached Intel inputs](../../packages/core/src/intel-pcs.ts) for standard TCB info per FMSPC, QE identity, PCK CRL per CA and the root CRL. The Privatemode SDK's permitted Intel GETs pass through the same cache; the SDK still owns verification and pi-tee does not add network destinations. Tinfoil replays collateral from the document offline and does not participate in this cache or its learned floors.
+
+On access pi-tee refreshes after one hour or at the signed `nextUpdate`, whichever comes first. A refresh failure rejects appraisal. Relative to a fresh fetch, new revocations can go unseen for up to that hour; even newly fetched, still-valid signed collateral can lag Intel's latest data. Every quote is verified again, including signatures, validity and revocation. A lower `tcbEvaluationDataNumber` for the same resource, a lower CRL number, or an earlier issuance time is rejected even if the previous item expired. This is separate from the H1 minimum of 20. The learned floors depend on the [local state and clock](commands-settings.md); they cannot prevent first-use replay of still-valid collateral or rollback by the local account.
+
 ## AMD SEV-SNP
 
 TCB components below use hexadecimal values; build and ABI are decimal. Both current and launch TCB must meet the local minima for H1, alongside publisher/manufacturer checks.

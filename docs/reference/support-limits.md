@@ -23,8 +23,10 @@ Use the locked Node 24 workspace and Pi 1.0.4. Local NVIDIA and Tinfoil CPU/rele
 | Tinfoil admission | Minimum of check +60 seconds, challenge +300 seconds and both witness timestamps +7 days; rechecked at dispatch/TLS handoff |
 | Tinfoil appraisal reuse | `appraisal=reuse` only: same route, model and policy, until 5 seconds before admission expiry; in memory, reusable only after a response body is read to a clean end with every frame authenticated; unavailable while its dispatch is unfinished; [selection](../../packages/tinfoil/src/public-session.ts) |
 | Tinfoil immutable cache | 96 MiB / 128 entries; [cache](../../packages/tinfoil/src/public-build.ts) |
+| [Intel TDX collateral](hardware-policy.md#intel-tdx) | 1 hour or earlier signed expiry; 1 MiB per body, 8 MiB / 128 entries on disk. No eviction of rollback floors. Requires [private local storage](commands-settings.md) with POSIX ownership checks; unavailable on native Windows |
 | NVIDIA local verifier | One worker per GPU, at most eight per process; 120 seconds and 256 MiB JavaScript heap each; [verifier](../../packages/core/src/nvidia-verifier.ts) |
 | NVIDIA reference-manifest cache | 1 hour / 8 MiB, filled only from runs NVIDIA's verifier accepted; [verifier](../../packages/core/src/nvidia-verifier.ts) |
+| NVIDIA OCSP | [One eight-GPU sample](../evidence/client/2026-12-18-intel-pcs.md#nvidia-ocsp) made 72 requests for 14 certificates. Each check has its own nonce; the HTTP bridge cannot reuse a response by certificate alone |
 | Chutes admission | Minimum of invocation-token expiry and fresh challenge +60 seconds; rechecked after hooks/encryption. One evidence `Retry-After` wait per request, only if 15 seconds of token life would remain |
 | Privatemode bootstrap/admission | 60 seconds; isolated worker disposed on cancellation/error; network/decrypted chunks use backpressure |
 
