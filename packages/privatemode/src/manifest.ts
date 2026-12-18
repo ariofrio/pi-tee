@@ -1,3 +1,5 @@
+import { checkManifestSchema } from "./manifest-schema.js";
+import { verifyManifestRelease } from "./release.js";
 import { createHash } from "node:crypto";
 import { readFile, mkdir, appendFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -9,13 +11,12 @@ export interface AdmittedManifest {
   sha256: string;
   source: string;
 }
-/** Local software-admission authority. A public log/reproduced pin can implement
- * this interface later; it cannot by itself raise a route above A2. */
+/** Local software admission alone cannot raise a route above A2. */
 export interface ManifestAdmissionPolicy {
   admit(signal: AbortSignal): Promise<AdmittedManifest>;
 }
 export const MANIFEST_SHA256 =
-  "384a2137e534357d74392bf3940373ff49d309d91551376b5a7f828e372af42b";
+  "3eff7d793b7a0676c88fc3b85400cf6e0f6191a9046c09b0e404a7ffb0d17587";
 export function createPinnedManifestPolicy(
   bytes: Uint8Array,
   sha256: string,
@@ -34,36 +35,53 @@ export function createPinnedManifestPolicy(
 export const shippedManifestPolicy: ManifestAdmissionPolicy = {
   async admit(signal) {
     const bytes = await readFile(
-      new URL("../manifests/v1.58.0.json", import.meta.url),
+      new URL("../manifests/v1.68.0.json", import.meta.url),
     );
     return createPinnedManifestPolicy(
       bytes,
       MANIFEST_SHA256,
-      "pi-tee:privatemode/v1.58.0",
+      "pi-tee:privatemode/v1.68.0",
     ).admit(signal);
   },
 };
 export const MANIFEST_CDN_URL =
   "https://cdn.confidential.cloud/privatemode/v2/manifest.json";
+async function cdnBytes(signal: AbortSignal, networkFetch?: typeof globalThis.fetch) {
+  const response = await fetchUpstream(
+    networkFetch ?? globalThis.fetch,
+    MANIFEST_CDN_URL,
+    { signal, redirect: "error", credentials: "omit" },
+    "evidence",
+    "TEE_WORKLOAD_PIN_REJECTED",
+  );
+  if (
+    response.redirected ||
+    (response.url && response.url !== MANIFEST_CDN_URL)
+  )
+    throw new TeeError("TEE_WORKLOAD_PIN_REJECTED");
+  return readBoundedBody(response.body, 1024 * 1024, signal);
+}
+
+export function createReleaseAttestedManifestPolicy(networkFetch?: typeof globalThis.fetch): ManifestAdmissionPolicy {
+  return {
+    async admit(signal) {
+      const bytes = await cdnBytes(signal, networkFetch);
+      checkManifestSchema(bytes);
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const source = await verifyManifestRelease(sha256, signal, networkFetch);
+      signal.throwIfAborted();
+      return { bytes, sha256, source };
+    },
+  };
+}
+
 export function createRecordedCdnManifestPolicy(options: {
   fetch?: typeof globalThis.fetch;
   record: (manifest: AdmittedManifest, signal: AbortSignal) => Promise<void>;
 }): ManifestAdmissionPolicy {
   return {
     async admit(signal) {
-      const response = await fetchUpstream(
-        options.fetch ?? globalThis.fetch,
-        MANIFEST_CDN_URL,
-        { signal, redirect: "error" },
-        "evidence",
-        "TEE_WORKLOAD_PIN_REJECTED",
-      );
-      if (
-        response.redirected ||
-        (response.url && response.url !== MANIFEST_CDN_URL)
-      )
-        throw new TeeError("TEE_WORKLOAD_PIN_REJECTED");
-      const bytes = await readBoundedBody(response.body, 1024 * 1024, signal);
+      const bytes = await cdnBytes(signal, options.fetch);
       const parsed = JSON.parse(
         new TextDecoder("utf-8", { fatal: true }).decode(bytes),
       );
@@ -87,11 +105,15 @@ export function createRecordedCdnManifestPolicy(options: {
 }
 export function manifestPolicyFromEnvironment(
   record: (manifest: AdmittedManifest, signal: AbortSignal) => Promise<void>,
+  networkFetch?: typeof globalThis.fetch,
+  env: NodeJS.ProcessEnv = process.env,
 ): ManifestAdmissionPolicy {
-  const mode = process.env.PI_PRIVATEMODE_MANIFEST_MODE ?? "hard-pin";
-  const path = process.env.PI_PRIVATEMODE_MANIFEST_PATH;
+  const path = env.PI_PRIVATEMODE_MANIFEST_PATH;
+  const mode = env.PI_PRIVATEMODE_MANIFEST_MODE ?? (path ? "hard-pin" : "release-attested");
+  if (mode === "release-attested" && !path)
+    return createReleaseAttestedManifestPolicy(networkFetch);
   if (mode === "logged-cdn" && !path)
-    return createRecordedCdnManifestPolicy({ record });
+    return createRecordedCdnManifestPolicy({ record, fetch: networkFetch });
   if (mode !== "hard-pin") throw new TeeError("TEE_WORKLOAD_PIN_REJECTED");
   if (!path) return shippedManifestPolicy;
   let pin: Promise<ManifestAdmissionPolicy> | undefined;

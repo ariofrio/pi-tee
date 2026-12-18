@@ -4,4 +4,7 @@ tools/nvidia-native/openssl.cnf text eol=lf
 tools/nvidia-native/patches/*.patch text eol=lf
 packages/core/wasm/* -text
 packages/tinfoil/wasm/* -text
+packages/privatemode/wasm/* -text
+packages/privatemode/manifests/*.json -text
+tools/github-release-verifier/github_trusted_root.json -text
 tools/tinfoil-public-build/testdata/* -text

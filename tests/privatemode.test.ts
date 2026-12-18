@@ -6,7 +6,7 @@ import {
   privatemodeCatalog,
   SHIPPED_CATALOG,
 } from "../packages/privatemode/src/catalog.js";
-import { createPinnedManifestPolicy, shippedManifestPolicy } from "../packages/privatemode/src/manifest.js";
+import { createPinnedManifestPolicy, MANIFEST_SHA256, shippedManifestPolicy } from "../packages/privatemode/src/manifest.js";
 import { decodeCoordinatorResponse } from "../packages/privatemode/src/evidence.js";
 
 test("the diagnostic decoder and Go verifier cannot select different case-aliased attestation fields", () => {
@@ -89,6 +89,13 @@ test("manifest admission holds an exact immutable pin and refuses a changed dige
       createPinnedManifestPolicy(new Uint8Array(1), first.sha256, "fixture"),
     /TEE_WORKLOAD_PIN_REJECTED/,
   );
+});
+
+test("the opt-in shipped hard pin is the v1.68.0 manifest", async () => {
+  assert.equal(MANIFEST_SHA256, "3eff7d793b7a0676c88fc3b85400cf6e0f6191a9046c09b0e404a7ffb0d17587");
+  const shipped = await shippedManifestPolicy.admit(AbortSignal.timeout(1000));
+  assert.equal(shipped.sha256, MANIFEST_SHA256);
+  assert.equal(shipped.source, "pi-tee:privatemode/v1.68.0");
 });
 
 import {
@@ -182,6 +189,7 @@ test("a manifest whose adoption record cannot be saved never sends credentials",
   let requests = 0;
   const adapter = createPrivatemodeProvider({
     policy: "trust-provider-and-host,code=fixed-private",
+    manifestPolicy: shippedManifestPolicy,
     recordAdmission: async () => {
       throw Error("disk full");
     },
@@ -204,6 +212,7 @@ test("a manifest whose adoption record cannot be saved never sends credentials",
 test("unverified Coordinator assertions and complete-looking GPU metadata cannot raise a route", async () => {
   const adapter = createPrivatemodeProvider({
     policy: "trust-provider-and-host,code=fixed-private",
+    manifestPolicy: shippedManifestPolicy,
     recordAdmission: async () => undefined,
     networkFetch: async () =>
       Response.json({
@@ -232,6 +241,7 @@ test("a rate-limited Coordinator attestation reports its status class, not the p
   const paths: string[] = [];
   const adapter = createPrivatemodeProvider({
     policy: "trust-provider-and-host,code=fixed-private",
+    manifestPolicy: shippedManifestPolicy,
     recordAdmission: async () => undefined,
     networkFetch: async (input) => {
       paths.push(new URL(new Request(input).url).pathname);
@@ -266,6 +276,7 @@ test("a Coordinator presenting a different manifest, policy closure or platform 
     const paths: string[] = [];
     const adapter = createPrivatemodeProvider({
       policy: "trust-provider-and-host,code=fixed-private",
+      manifestPolicy: shippedManifestPolicy,
       recordAdmission: async () => undefined,
       networkFetch: async (input) => {
         const path = new URL(new Request(input).url).pathname;

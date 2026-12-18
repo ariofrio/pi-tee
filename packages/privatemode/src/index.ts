@@ -1,3 +1,4 @@
+import { checkManifestSchema } from "./manifest-schema.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import {
@@ -21,6 +22,7 @@ import { openPrivatemodeTransport } from "./transport.js";
 import { PRIVATEMODE_BASE_URL } from "./wire.js";
 export {
   createPinnedManifestPolicy,
+  createReleaseAttestedManifestPolicy,
   createRecordedCdnManifestPolicy,
   manifestRecorder,
   MANIFEST_SHA256,
@@ -29,12 +31,13 @@ export {
 export { PRIVATEMODE_MODELS } from "./catalog.js";
 export const PRIVATEMODE_ASSUMPTIONS = [
   "Trust: local Pi/runtime/extensions/tools and hash-pinned Privatemode 1.58.0 SDK/WASM; Intel, AMD and NVIDIA as manufacturers; Privatemode and its serving hosts.",
-  "A2/H3/G3/X3: locally admitted exact manifest; Coordinator state and mesh CA authenticated freshly per request; workers' freshness/floors and complete GPU coverage are unverified. Observed Coordinator SNP build 1 is below pi-tee's Genoa minimum 21; no H1 claim.",
+  "A2/H3/G3/X3: locally admitted exact manifest; Coordinator state and mesh CA authenticated freshly per request; workers' freshness/floors and complete GPU coverage are unverified. The Coordinator's own floor result is a diagnostic and cannot raise H3; no H1 claim.",
   "WebPKI gateway api.privatemode.ai sees Authorization: Bearer API key, paths, model (Privatemode-Target-Model), salted prefix shard keys, estimated token length when supplied, client/version, user request ID, secret ID and OAE public headers; ciphertext length, timing and IP address. The complete chat JSON body, tools, reasoning and stream response body are encrypted.",
   "Bootstrap also exposes a fresh random nonce, attestation evidence, manifest/policy hashes, mesh certificates, client ephemeral public key and encapsulated key/signature. Intel/AMD collateral services see certificate identifiers and timing, with no API credential or content.",
   "Plaintext/key recipients: local client; manifest-admitted secret service, inference proxies and engines, GPU devices and other admitted workloads able to obtain the shared deployment secret. Source-reviewed Coordinator admission, key custody, recovery, telemetry and storage behavior remain unverified at A2; weakest component counts.",
   "X3: container logs are operator-readable; the OTLP relay forwards raw bodies to an unattested collector without a payload-field allowlist. Content-free egress and plaintext-free storage are not verified.",
-  "Manifest modes: hard-pin rejects every changed manifest; explicit logged-cdn authorizes newly fetched CDN bytes only after saving their change record. The SDK never re-fetches on mismatch. No proxyless API, NRAS, rotation refresh, redirect or inference resend. Pi tools/extensions and other providers remain outside this provider's boundary.",
+  "Default release-attested: manifest changes require a public immutable edgelesssys/privatemode-public release. Trust GitHub's release Attester and timestamp service. This is not build provenance; no public transparency log or rollback protection. CDN sees IP/timing; GitHub also sees the manifest digest and tag. TEE_MANIFEST_RELEASE_UNAVAILABLE can mean the CDN led publication; retry later. TEE_MANIFEST_RELEASE_REJECTED or TEE_MANIFEST_SCHEMA_REJECTED blocks unverified or incompatible evidence.",
+  "Opt-in modes: hard-pin rejects every changed manifest; explicit logged-cdn authorizes newly fetched CDN bytes only after saving their change record. The SDK never re-fetches on mismatch. No proxyless API, NRAS, rotation refresh, redirect or inference resend. Pi tools/extensions and other providers remain outside this provider's boundary.",
   "Catalog starts from the shipped tool-chat snapshot. Credentialed native refresh filters live /v1/models to the three admitted model IDs; catalog claims never raise levels. Prices are unavailable; Reasoning-off/minimal maps to low for these effort-only models; GLM medium/high maps to high.",
   "Provider retention, training and audit commitments have not been appraised and never gate admission. Physical host attacks are outside the model.",
 ];
@@ -53,7 +56,7 @@ export function createPrivatemodeProvider(
   const record =
     options.recordAdmission ?? manifestRecorder(options.admissionLog);
   const admissionPolicy =
-    options.manifestPolicy ?? manifestPolicyFromEnvironment(record);
+    options.manifestPolicy ?? manifestPolicyFromEnvironment(record, options.networkFetch);
   const catalogAuth = new AsyncLocalStorage<string>();
   const integration = createTeeProvider({
     id: "privatemode",
@@ -110,7 +113,9 @@ export function createPrivatemodeProvider(
             manifest.sha256
           )
             throw new TeeError("TEE_WORKLOAD_PIN_REJECTED");
-          await record(manifest, signal);
+          checkManifestSchema(manifest.bytes);
+          await record({ ...manifest, bytes: Uint8Array.from(manifest.bytes) }, signal);
+          signal.throwIfAborted();
           return openPrivatemodeTransport({
             apiKey,
             model: model.id,

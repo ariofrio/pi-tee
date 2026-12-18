@@ -18,8 +18,8 @@ Replace `<provider>` with `nearai`, `tinfoil`, `chutes` or `privatemode`.
 | `NEARAI_API_KEY`, `TINFOIL_API_KEY`, `CHUTES_API_KEY`, `PRIVATEMODE_API_KEY` | Provider credential fallback; Pi's stored key wins |
 | `PI_TEE_OFFLINE=1` | Skip startup discovery; does not authorize offline evidence or inference |
 | `PI_NEARAI_MODEL_VISIBILITY=tee` / `all` | Default TEE-only visibility versus labeled full catalog |
-| `PI_PRIVATEMODE_MANIFEST_MODE=hard-pin` / `logged-cdn` | [Manifest admission](../providers/privatemode.md#manifest-admission); hard-pin is default |
-| `PI_PRIVATEMODE_MANIFEST_PATH` | Immutable local manifest captured at provider creation; cannot combine with logged-CDN |
+| `PI_PRIVATEMODE_MANIFEST_MODE=release-attested` / `hard-pin` / `logged-cdn` | [Manifest admission](../providers/privatemode.md#manifest-admission); release-attested is default |
+| `PI_PRIVATEMODE_MANIFEST_PATH` | Selects hard-pin when mode is unset; local bytes captured at first admission; incompatible with other modes |
 
 Pi stores model snapshots with four-hour freshness checks. Failed refresh keeps the previous models; direct endpoint availability is adapter-owned and is not persisted in snapshots. Catalog timestamps do not extend evidence expiry. Model capabilities, prices and TEE labels are provider claims.
 

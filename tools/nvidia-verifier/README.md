@@ -1,11 +1,13 @@
 # WebAssembly verifiers
 
-`node scripts/build-wasm-verifiers.mjs` builds two verifiers:
+`node scripts/build-wasm-verifiers.mjs` builds four verifiers:
 
 - **`nvattest.wasm.gz` and `nvattest.mjs`** in [`packages/core/wasm`](../../packages/core/wasm): NVIDIA's local file-evidence verifier, compiled with Emscripten and shared by both providers.
+- **`snp-report-verifier.wasm.gz`** in [core](../../packages/core/wasm): the [SEV-SNP report verifier](../snp-report-verifier/README.md).
+- **`github-release-verifier.wasm.gz`** in [Privatemode](../../packages/privatemode/wasm): the [GitHub release verifier](../github-release-verifier/README.md).
 - **`tinfoil-public-build.wasm.gz`** in [`packages/tinfoil/wasm`](../../packages/tinfoil/wasm): the [public-build CPU and release verifier](../tinfoil-public-build/README.md), compiled as a WASI command.
 
-Users need no compilers, containers or downloads: each package checks its files against [`nvidia-artifacts.ts`](../../packages/core/src/nvidia-artifacts.ts) or [`wasm-artifacts.ts`](../../packages/tinfoil/src/wasm-artifacts.ts) before compiling or importing them, and uses the checked bytes rather than reading the file again. The same bytes run on every Pi platform, under both Node and Bun.
+Users need no compilers, containers or downloads: each package checks its files against [`nvidia-artifacts.ts`](../../packages/core/src/nvidia-artifacts.ts), [`snp-artifacts.ts`](../../packages/core/src/snp-artifacts.ts), [`release-artifacts.ts`](../../packages/privatemode/src/release-artifacts.ts) or [`wasm-artifacts.ts`](../../packages/tinfoil/src/wasm-artifacts.ts) before compiling or importing them, and uses the checked bytes rather than reading the file again. The same bytes run on every Pi platform, under both Node and Bun.
 
 ## Sources and changes
 
@@ -36,7 +38,7 @@ Pins cover the uncompressed modules, since gzip output varies between zlib versi
 
 The triplet removes vcpkg and Emscripten source paths from objects. A hash-locked [port patch](patches/vcpkg-openssl-fixed-paths.patch) and a triplet option fix the OpenSSL module/engine and libxml2 catalog paths that would otherwise embed the build root.
 
-Maintainers need Git, CMake, a C/C++ host toolchain, Rust 1.90.0 with the `wasm32-unknown-emscripten` target, and Go. `PI_TEE_BUILD_CARGO` selects Cargo; `PI_TEE_WASM_BUILD_DIR` selects the build directory. The build also writes third-party notices beside each module: [NVIDIA's](../../packages/core/wasm/THIRD_PARTY_LICENSES.txt) cover NVIDIA, the Emscripten runtime, every vcpkg port and Rust crate linked into it, and [the public-build helper's](../../packages/tinfoil/wasm/THIRD_PARTY_LICENSES.txt) and [the SEV-SNP report verifier's](../../packages/core/wasm/SNP_THIRD_PARTY_LICENSES.txt) cover every Go module in each.
+Maintainers need Git, CMake, a C/C++ host toolchain, Rust 1.90.0 with the `wasm32-unknown-emscripten` target, and Go. `PI_TEE_BUILD_CARGO` selects Cargo; `PI_TEE_WASM_BUILD_DIR` selects the build directory. The build also writes third-party notices beside each module: [NVIDIA's](../../packages/core/wasm/THIRD_PARTY_LICENSES.txt) cover NVIDIA, the Emscripten runtime, every vcpkg port and Rust crate linked into it, and [the public-build helper's](../../packages/tinfoil/wasm/THIRD_PARTY_LICENSES.txt), [the GitHub release verifier's](../../packages/privatemode/wasm/THIRD_PARTY_LICENSES.txt) and [the SEV-SNP report verifier's](../../packages/core/wasm/SNP_THIRD_PARTY_LICENSES.txt) cover every Go module in each.
 
 ## Checks
 

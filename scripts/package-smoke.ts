@@ -24,7 +24,7 @@ try {
     for (const file of ["LICENSE", "README.md", "dist/index.js", "dist/index.d.ts", ...(name === "core" ? [] : ["dist/extension.js"])]) assert.ok(files.includes(file), `${name} includes ${file}`);
     if (name === "core") for (const file of ["wasm/nvattest.wasm.gz", "wasm/nvattest.mjs", "wasm/THIRD_PARTY_LICENSES.txt", "wasm/snp-report-verifier.wasm.gz", "wasm/SNP_THIRD_PARTY_LICENSES.txt", "dist/nvattest-worker.js", "dist/nvattest-bridge.js"]) assert.ok(files.includes(file), `core includes ${file}`);
     if (name === "tinfoil") for (const file of ["wasm/tinfoil-public-build.wasm.gz", "wasm/THIRD_PARTY_LICENSES.txt"]) assert.ok(files.includes(file), `tinfoil includes ${file}`);
-    if (name === "privatemode") for (const file of ["manifests/v1.58.0.json", "dist/worker.js", "dist/sdk.js", "dist/evidence.js", "dist/manifest.js"]) assert.ok(files.includes(file), `privatemode includes ${file}`);
+    if (name === "privatemode") for (const file of ["manifests/v1.68.0.json", "wasm/github-release-verifier.wasm.gz", "wasm/THIRD_PARTY_LICENSES.txt", "dist/release-artifacts.js", "dist/worker.js", "dist/sdk.js", "dist/evidence.js", "dist/manifest.js"]) assert.ok(files.includes(file), `privatemode includes ${file}`);
     packed.set(name, join(scratch, result.filename));
   }
   for (const name of ["nearai", "tinfoil", "chutes", "privatemode"]) {

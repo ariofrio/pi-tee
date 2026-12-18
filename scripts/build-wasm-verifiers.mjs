@@ -9,10 +9,9 @@ import { pipeline } from "node:stream/promises";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 // Maintainer build of the platform-independent verifier modules: NVIDIA's
-// verifier and the SEV-SNP report verifier ship in packages/core/wasm and the
-// public-build CPU helper in packages/tinfoil/wasm. Every source is pinned; the
-// output hashes are written to nvidia-artifacts.ts, snp-artifacts.ts and
-// wasm-artifacts.ts and must match an independent rebuild.
+// verifier and SEV-SNP helper ship in core, and the public-build and GitHub
+// release helpers in their provider packages. Every source is pinned; the
+// generated artifact hashes must match an independent rebuild.
 const recipe = resolve("tools/nvidia-verifier");
 const lock = JSON.parse(await readFile(resolve(recipe, "source-lock.json"), "utf8"));
 const root = resolve(process.env.PI_TEE_WASM_BUILD_DIR ?? ".scratch/work/wasm-build");
@@ -45,44 +44,43 @@ async function source(name) {
   return path;
 }
 
-// The public-build CPU verifier as a WASI command. in-toto's Unix-only
+// The Go verifiers as WASI commands. in-toto's Unix-only
 // writability check is replaced in the vendored copy; verification never writes.
 function goEnvironment() {
   return { ...baseEnv, GOTOOLCHAIN: lock.go, GOFLAGS: "", CGO_ENABLED: "0", GOPATH: resolve(root, "gopath"), GOCACHE: resolve(root, "gocache") };
 }
 async function buildGoHelper() {
-  const goSource = resolve(root, "go-source");
-  const goEnv = goEnvironment();
-  await rm(goSource, { recursive: true, force: true });
-  await mkdir(goSource, { recursive: true });
-  const helper = resolve("tools/tinfoil-public-build");
-  for (const name of await readdir(helper)) {
-    if ((name.endsWith(".go") && !name.endsWith("_test.go")) || ["go.mod", "go.sum", "trusted_root.json"].includes(name)) await copyFile(resolve(helper, name), resolve(goSource, name));
-  }
-  run("go", ["mod", "vendor"], goSource, goEnv);
-  const vendored = resolve(goSource, "vendor/github.com/in-toto/in-toto-golang/in_toto/util_unix.go");
-  assert.ok((await stat(vendored)).isFile());
-  await copyFile(resolve(helper, "wasi/in_toto_util_unix.go.in"), vendored);
-  const helperWasm = resolve(root, "tinfoil-public-build.wasm");
-  run("go", ["build", "-mod=vendor", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=", "-o", helperWasm, "."],
-    goSource, { ...goEnv, GOOS: "wasip1", GOARCH: "wasm" });
-  return helperWasm;
+  return buildModule("tinfoil-public-build", "trusted_root.json", "go-source");
 }
-// The SEV-SNP report verifier: go-sev-guest only, no vendored patches.
-async function buildSnpHelper() {
-  const snpSource = resolve(root, "snp-source");
+async function buildModule(name, asset, directory = name + "-source") {
+  const source = resolve(root, directory);
   const goEnv = goEnvironment();
-  await rm(snpSource, { recursive: true, force: true });
-  await mkdir(snpSource, { recursive: true });
-  const helper = resolve("tools/snp-report-verifier");
-  for (const name of await readdir(helper)) {
-    if ((name.endsWith(".go") && !name.endsWith("_test.go")) || ["go.mod", "go.sum", "turin_cert_chain.pem"].includes(name)) await copyFile(resolve(helper, name), resolve(snpSource, name));
+  await rm(source, { recursive: true, force: true });
+  await mkdir(source, { recursive: true });
+  const helper = resolve("tools", name);
+  for (const file of await readdir(helper)) {
+    if ((file.endsWith(".go") && !file.endsWith("_test.go")) || ["go.mod", "go.sum", asset].includes(file)) await copyFile(resolve(helper, file), resolve(source, file));
   }
-  run("go", ["mod", "vendor"], snpSource, goEnv);
-  const snpWasm = resolve(root, "snp-report-verifier.wasm");
-  run("go", ["build", "-mod=vendor", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=", "-o", snpWasm, "."],
-    snpSource, { ...goEnv, GOOS: "wasip1", GOARCH: "wasm" });
-  return snpWasm;
+  run("go", ["mod", "vendor"], source, goEnv);
+  if (name !== "snp-report-verifier") {
+    const vendored = resolve(source, "vendor/github.com/in-toto/in-toto-golang/in_toto/util_unix.go");
+    assert.ok((await stat(vendored)).isFile());
+    await copyFile(resolve("tools/tinfoil-public-build/wasi/in_toto_util_unix.go.in"), vendored);
+  }
+  const wasm = resolve(root, name + ".wasm");
+  run("go", ["build", "-mod=vendor", "-trimpath", "-buildvcs=false", "-ldflags=-s -w -buildid=", "-o", wasm, "."],
+    source, { ...goEnv, GOOS: "wasip1", GOARCH: "wasm" });
+  return wasm;
+}
+async function buildStandalone(name, asset, destination, licenseName) {
+  const source = resolve(root, name + "-source");
+  const bytes = await readFile(await buildModule(name, asset));
+  await mkdir(destination, { recursive: true });
+  await writeFile(resolve(destination, name + ".wasm.gz"), gzipSync(bytes, { level: 9 }));
+  const notices = [];
+  await goNotices(source, async (title, path) => { notices.push(`==== ${title} ====\n\n${(await readFile(path, "utf8")).trim()}\n`); });
+  await writeFile(resolve(destination, licenseName), notices.join("\n"));
+  return sha256(bytes);
 }
 async function goNotices(source, add) {
   await add("Go standard library", resolve(run("go", ["env", "GOROOT"], source, goEnvironment(), true), "LICENSE"));
@@ -95,13 +93,11 @@ async function goNotices(source, add) {
 async function licenseFiles(directory) {
   return (await readdir(directory).catch(() => [])).filter(name => /^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE)([-._].*)?$/i.test(name)).sort();
 }
-async function writeSnpHelper(snpWasm) {
-  const bytes = await readFile(snpWasm);
-  await writeFile(resolve(nvidiaOutput, "snp-report-verifier.wasm.gz"), gzipSync(bytes, { level: 9 }));
-  const snpNotices = [];
-  await goNotices(resolve(root, "snp-source"), async (title, path) => { snpNotices.push(`==== ${title} ====\n\n${(await readFile(path, "utf8")).trim()}\n`); });
-  await writeFile(resolve(nvidiaOutput, "SNP_THIRD_PARTY_LICENSES.txt"), snpNotices.join("\n"));
-  return sha256(bytes);
+async function standaloneDigests() {
+  return {
+    "snp-report-verifier.wasm": await buildStandalone("snp-report-verifier", "turin_cert_chain.pem", nvidiaOutput, "SNP_THIRD_PARTY_LICENSES.txt"),
+    "github-release-verifier.wasm": await buildStandalone("github-release-verifier", "github_trusted_root.json", resolve("packages/privatemode/wasm"), "THIRD_PARTY_LICENSES.txt"),
+  };
 }
 async function writeArtifactDigests(digests) {
   const generated = (name, entries) => `// Generated by scripts/build-wasm-verifiers.mjs from tools/nvidia-verifier/source-lock.json.
@@ -110,19 +106,19 @@ export const ${name} = Object.freeze(${JSON.stringify(entries, null, 2)});
   await writeFile(resolve("packages/core/src/nvidia-artifacts.ts"), generated("NVIDIA_ARTIFACTS", { "nvattest.wasm": digests["nvattest.wasm"], "nvattest.mjs": digests["nvattest.mjs"] }));
   await writeFile(resolve("packages/core/src/snp-artifacts.ts"), generated("SNP_ARTIFACTS", { "snp-report-verifier.wasm": digests["snp-report-verifier.wasm"] }));
   await writeFile(resolve("packages/tinfoil/src/wasm-artifacts.ts"), generated("WASM_ARTIFACTS", { "tinfoil-public-build.wasm": digests["tinfoil-public-build.wasm"] }));
+  await writeFile(resolve("packages/privatemode/src/release-artifacts.ts"), generated("RELEASE_ARTIFACTS", { "github-release-verifier.wasm": digests["github-release-verifier.wasm"] }));
   console.log(JSON.stringify(digests, null, 2));
 }
 
-// `--go-only` rebuilds just the Go CPU helpers and keeps the committed
+// `--go-only` rebuilds just the Go helpers and keeps the committed
 // NVIDIA artifacts, for iterating on the Go policy. Releases use a full build.
 const goOnly = process.argv.includes("--go-only");
 if (goOnly) {
   const helperWasm = await readFile(await buildGoHelper());
   await writeFile(resolve(output, "tinfoil-public-build.wasm.gz"), gzipSync(helperWasm, { level: 9 }));
-  const snpDigest = await writeSnpHelper(await buildSnpHelper());
   const digests = { "nvattest.wasm": sha256(gunzipSync(await readFile(resolve(nvidiaOutput, "nvattest.wasm.gz")))),
     "nvattest.mjs": sha256(await readFile(resolve(nvidiaOutput, "nvattest.mjs"))), "tinfoil-public-build.wasm": sha256(helperWasm),
-    "snp-report-verifier.wasm": snpDigest };
+    ...await standaloneDigests() };
   await writeArtifactDigests(digests);
   process.exit(0);
 }
@@ -213,7 +209,6 @@ run("cmake", ["--build", build, "--parallel", "4"], root, vcpkgEnv);
 
 const goSource = resolve(root, "go-source");
 await buildGoHelper();
-const snpWasm = await buildSnpHelper();
 
 // License inventory for everything linked into each module.
 const nvidiaNotices = [], helperNotices = [];
@@ -250,7 +245,7 @@ await writeFile(resolve(nvidiaOutput, "nvattest.wasm.gz"), gzipSync(nvattest, { 
 await writeFile(resolve(nvidiaOutput, "nvattest.mjs"), glue);
 await writeFile(resolve(output, "tinfoil-public-build.wasm.gz"), gzipSync(helperWasm, { level: 9 }));
 const digests = { "nvattest.wasm": sha256(nvattest), "nvattest.mjs": sha256(glue), "tinfoil-public-build.wasm": sha256(helperWasm),
-  "snp-report-verifier.wasm": await writeSnpHelper(snpWasm) };
+  ...await standaloneDigests() };
 await writeFile(resolve(nvidiaOutput, "THIRD_PARTY_LICENSES.txt"), nvidiaNotices.join("\n"));
 await writeFile(resolve(output, "THIRD_PARTY_LICENSES.txt"), helperNotices.join("\n"));
 await writeArtifactDigests(digests);
