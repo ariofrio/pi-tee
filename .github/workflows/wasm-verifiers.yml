@@ -26,6 +26,7 @@ on:
       - packages/core/src/wasi*.ts
       - packages/core/src/pinned-tls.ts
       - packages/core/src/transport.ts
+      - packages/nearai/src/catalog.ts
       - packages/nearai/src/direct-channel.ts
       - packages/nearai/src/discovery.ts
       - packages/nearai/src/direct.ts
@@ -63,6 +64,7 @@ on:
       - packages/core/src/wasi*.ts
       - packages/core/src/pinned-tls.ts
       - packages/core/src/transport.ts
+      - packages/nearai/src/catalog.ts
       - packages/nearai/src/direct-channel.ts
       - packages/nearai/src/discovery.ts
       - packages/nearai/src/direct.ts

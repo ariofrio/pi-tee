@@ -4,21 +4,21 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { collateralOracle, RIM_LAYOUT_CODES } from "./research/nvidia-collateral.js";
 import { CERTIFICATE_CHAINS, checkGpuAppraisal, GPU_POLICIES } from "../packages/core/src/gpu-appraisal.js";
-import { acceptedProbe, changedMode, freshGpuEvidence, GpuEvidenceUnavailable, nearDirectSource, tinfoilGemmaSource, type GpuEvidence, type GpuFixture } from "./research/nvidia-evidence.js";
+import { acceptedProbe, changedMode, freshGpuEvidence, GpuEvidenceUnavailable, nearDirectSource, nearGatewaySource, tinfoilGemmaSource, type GpuEvidence, type GpuFixture } from "./research/nvidia-evidence.js";
 import { runNvidiaVerifier } from "../packages/core/src/nvidia-verifier.js";
 
 // GPU verifier seam only: no CPU/workload appraisal, credentials or inference.
 // Evidence comes from the first source that answers a fresh challenge with
 // reports the shared GPU policy could admit: one Hopper GPU from a public
-// Tinfoil Gemma worker, then a CVM's GPUs from an endpoint in NEAR's public
-// direct registry. A complete lack of evidence fails this live check rather
+// Tinfoil Gemma worker, then a NEAR model CVM via the gateway or (last)
+// Direct. A complete lack of evidence fails this live check rather
 // than skipping it, and is reported apart from a verifier failure.
 async function fixture(): Promise<GpuFixture> {
   if (process.env.PI_TEE_NVIDIA_TEST_EVIDENCE) {
     const { nonce, evidence } = JSON.parse(await readFile(process.env.PI_TEE_NVIDIA_TEST_EVIDENCE, "utf8"));
     return { source: "file", nonce, evidence: Array.isArray(evidence) ? evidence : [evidence] };
   }
-  return freshGpuEvidence([tinfoilGemmaSource(), nearDirectSource()], AbortSignal.timeout(180000));
+  return freshGpuEvidence([tinfoilGemmaSource(), nearGatewaySource(), nearDirectSource()], AbortSignal.timeout(270000));
 }
 function changedCertificate(evidence: GpuEvidence) {
   let changed = false;

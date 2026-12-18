@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { acceptedProbe, changedMode, freshGpuEvidence, GpuEvidenceUnavailable, nearDirectSource, tinfoilGemmaSource } from "../scripts/research/nvidia-evidence.js";
+import { acceptedProbe, changedMode, freshGpuEvidence, GpuEvidenceUnavailable, nearDirectSource, nearGatewaySource, tinfoilGemmaSource } from "../scripts/research/nvidia-evidence.js";
 import { collateralOracle } from "../scripts/research/nvidia-collateral.js";
 import { parseHopperGpuMode } from "../packages/core/src/gpu-mode.js";
 import { claim, nonce, report } from "./gpu-fixture.js";
@@ -38,15 +38,66 @@ function network(routes: Record<string, (url: URL) => Response | Promise<Respons
 const registry = (...domains: string[]) => json({ endpoints: domains.map(domain => ({ domain, models: ["synthetic/model"] })) });
 const challengeOf = (url: URL) => url.searchParams.get("nonce")!;
 
-test("falls back from unavailable Tinfoil discovery to NEAR's direct endpoints and binds the evidence to a fresh nonce", async () => {
+const gateway = "cloud-api.near.ai";
+const model = "synthetic/model";
+const catalog = () => json({ models: [{ modelId: model, metadata: { providerType: "vllm", attestationSupported: true } }] });
+
+test("NEAR gateway selects one intact nonce-bound model report, never a gateway report or a mix of replicas", async () => {
+  const net = network({
+    [gateway]: url => {
+      if (url.pathname === "/v1/model/list") return catalog();
+      const challenge = challengeOf(url);
+      const valid = { ...nearReport(challenge, "BLACKWELL", MPT), model_name: model };
+      const stale = { ...valid, request_nonce: nonce };
+      const other = { ...valid, model_name: "other/model" };
+      const malformed = { ...valid, nvidia_payload: "{" };
+      return json({ gateway_attestation: valid, model_attestations: [stale, other, malformed, valid, valid] });
+    },
+  });
+  const fixture = await freshGpuEvidence([nearGatewaySource(net.fetch), nearDirectSource(net.fetch)], AbortSignal.timeout(10000));
+  assert.equal(fixture.source, "near-gateway");
+  assert.deepEqual(net.hosts(), [gateway, gateway]);
+  const request = net.requests[1]!;
+  assert.equal(request.url.pathname, "/v1/attestation/report");
+  assert.equal(request.url.searchParams.get("model"), model);
+  assert.equal(request.url.searchParams.get("provider"), "near");
+  assert.equal(request.redirect, "error");
+  assert.match(fixture.nonce, /^[a-f0-9]{64}$/);
+  assert.equal(challengeOf(request.url), fixture.nonce);
+  assert.equal(fixture.evidence.length, 8);
+  assert.ok(fixture.evidence.every(item => item.nonce === fixture.nonce));
+});
+
+test("gateway rejects non-model, mismatched, stale or partial GPU evidence without disclosing it", async () => {
+  const net = network({
+    [gateway]: url => {
+      if (url.pathname === "/v1/model/list") return catalog();
+      const challenge = challengeOf(url);
+      const valid = { ...nearReport(challenge, "BLACKWELL", MPT), model_name: model };
+      const partial = JSON.parse(valid.nvidia_payload);
+      partial.evidence_list[7].nonce = nonce;
+      return json({ gateway_attestation: valid, model_attestations: [
+        { ...valid, model_name: "other/model" }, { ...valid, request_nonce: nonce },
+        { ...valid, nvidia_payload: nearReport(nonce, "BLACKWELL", MPT).nvidia_payload },
+        { ...valid, nvidia_payload: JSON.stringify(partial) },
+      ] });
+    },
+  });
+  await assert.rejects(freshGpuEvidence([nearGatewaySource(net.fetch)], AbortSignal.timeout(10000)), /near-gateway: none of 1 models/);
+});
+
+test("falls back from unavailable Tinfoil discovery and NEAR gateway to direct endpoints with a fresh nonce", async () => {
   const net = network({
     "inference.tinfoil.sh": () => json(tinfoilDelivery("")),
     "router-0.tinfoil.sh": () => json(tinfoilDelivery("")),
+    [gateway]: url => url.pathname === "/v1/model/list" ? catalog() : new Response(null, { status: 503 }),
     "completions.near.ai": () => registry("blackwell.completions.near.ai"),
     "blackwell.completions.near.ai": url => json(nearReport(challengeOf(url), "BLACKWELL", MPT)),
   });
-  const fixture = await freshGpuEvidence([tinfoilGemmaSource(net.fetch), nearDirectSource(net.fetch)], AbortSignal.timeout(10000));
+  const fixture = await freshGpuEvidence([tinfoilGemmaSource(net.fetch), nearGatewaySource(net.fetch), nearDirectSource(net.fetch)], AbortSignal.timeout(10000));
   assert.equal(fixture.source, "near-direct");
+  assert.ok(net.hosts().includes(gateway));
+  assert.notEqual(fixture.nonce, challengeOf(net.requests.find(({ url }) => url.host === gateway && url.searchParams.has("nonce"))!.url));
   assert.equal(fixture.host, "blackwell.completions.near.ai");
   assert.equal(fixture.evidence.length, 8);
   const request = net.requests.find(({ url }) => url.host === "blackwell.completions.near.ai")!;
@@ -64,7 +115,7 @@ test("prefers a one-GPU Tinfoil worker and does not contact NEAR when Tinfoil su
     [TINFOIL_WORKER]: url => json(tinfoilEnvelope(challengeOf(url))),
     "completions.near.ai": () => registry("blackwell.completions.near.ai"),
   });
-  const fixture = await freshGpuEvidence([tinfoilGemmaSource(net.fetch), nearDirectSource(net.fetch)], AbortSignal.timeout(10000));
+  const fixture = await freshGpuEvidence([tinfoilGemmaSource(net.fetch), nearGatewaySource(net.fetch), nearDirectSource(net.fetch)], AbortSignal.timeout(10000));
   assert.equal(fixture.source, "tinfoil-gemma");
   assert.equal(fixture.evidence.length, 1);
   assert.equal(parseHopperGpuMode(fixture.evidence[0]!.evidence), "spt");
@@ -88,11 +139,12 @@ test("skips NEAR endpoints whose evidence the shared GPU policy cannot admit or 
 
 test("reports every source's reason when no fresh evidence is available, distinct from a verifier failure", async () => {
   const net = network({ "completions.near.ai": () => new Response(null, { status: 503 }) });
-  const error = await freshGpuEvidence([tinfoilGemmaSource(net.fetch), nearDirectSource(net.fetch)], AbortSignal.timeout(10000)).then(() => undefined, error => error);
+  const error = await freshGpuEvidence([tinfoilGemmaSource(net.fetch), nearGatewaySource(net.fetch), nearDirectSource(net.fetch)], AbortSignal.timeout(10000)).then(() => undefined, error => error);
   assert.ok(error instanceof GpuEvidenceUnavailable);
-  assert.deepEqual(error.attempts.map(attempt => attempt.source), ["tinfoil-gemma", "near-direct"]);
+  assert.deepEqual(error.attempts.map(attempt => attempt.source), ["tinfoil-gemma", "near-gateway", "near-direct"]);
   assert.match(error.message, /^No fresh GPU evidence source was available/);
   assert.match(error.message, /tinfoil-gemma: TEE_WORKER_DISCOVERY_UNAVAILABLE/);
+  assert.match(error.message, /near-gateway: model catalog unavailable/);
   assert.match(error.message, /near-direct: endpoint registry unavailable/);
 });
 

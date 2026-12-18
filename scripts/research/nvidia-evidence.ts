@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { readBoundedBody } from "../../packages/core/src/transport.js";
 import { CERTIFICATE_CHAINS, GPU_POLICIES, gpuVersionsAllowed, REQUIRED_CLAIMS, requiredGpuMode } from "../../packages/core/src/gpu-appraisal.js";
 import { parseHopperGpuMode } from "../../packages/core/src/gpu-mode.js";
+import { NEAR_BASE_URL } from "../../packages/nearai/src/catalog.js";
 import { NEAR_DIRECT_HOST, NEAR_ENDPOINT_REGISTRY } from "../../packages/nearai/src/discovery.js";
 import { discoverTinfoilWorkers } from "../../packages/tinfoil/src/worker-discovery.js";
 
@@ -85,6 +86,57 @@ export function tinfoilGemmaSource(fetch: typeof globalThis.fetch = globalThis.f
   };
 }
 
+function nearReports(report: any, nonce: string): GpuEvidence[] {
+  if (report?.request_nonce !== nonce || typeof report.nvidia_payload !== "string" || report.nvidia_payload.length > 2 * 1024 * 1024) throw new Unavailable();
+  const payload = JSON.parse(report.nvidia_payload);
+  if (!payload || typeof payload !== "object" || Object.keys(payload).sort().join() !== "arch,evidence_list,nonce" || payload.nonce !== nonce ||
+      !Array.isArray(payload.evidence_list) || payload.evidence_list.length > MAX_GPUS) throw new Unavailable();
+  const evidence = payload.evidence_list.map((item: unknown) => {
+    if (!item || typeof item !== "object" || Object.keys(item).sort().join() !== "arch,certificate,evidence,nonce") throw new Unavailable();
+    return gpuEvidence(item, payload.arch, nonce);
+  });
+  if (!admissibleShape(evidence)) throw new Unavailable();
+  return evidence;
+}
+
+/** The gateway can return several replicas. Each is an independent candidate, never part of a combined set. */
+export function nearGatewaySource(fetch: typeof globalThis.fetch = globalThis.fetch): GpuEvidenceSource {
+  return {
+    name: "near-gateway",
+    async fetch(signal) {
+      let catalog: any;
+      try { catalog = await readJson(fetch, `${NEAR_BASE_URL}/model/list?limit=100`, 2 * 1024 * 1024, signal); }
+      catch { signal.throwIfAborted(); throw new Unavailable("model catalog unavailable"); }
+      if (!Array.isArray(catalog?.models) || catalog.models.length > 100) throw new Unavailable("model catalog unavailable");
+      const models = new Set<string>();
+      for (const entry of catalog.models) {
+        if (entry?.metadata?.providerType === "vllm" && entry.metadata.attestationSupported === true &&
+            typeof entry.modelId === "string" && entry.modelId.length > 0 && entry.modelId.length <= 256) models.add(entry.modelId);
+      }
+      // Prefer a known Blackwell deployment while listed. Query one model at a
+      // time: a single response can already contain dozens of GPU reports.
+      const preferred = "deepseek-ai/DeepSeek-V4.1-Flash-1214";
+      const candidates = models.delete(preferred) ? [preferred, ...models] : [...models];
+      for (const model of candidates) {
+        signal.throwIfAborted();
+        const nonce = challenge();
+        const query = new URLSearchParams({ model, provider: "near", nonce, signing_algo: "ed25519", include_tls_fingerprint: "false" });
+        const attempt = AbortSignal.any([signal, AbortSignal.timeout(15000)]);
+        let response: any;
+        try { response = await readJson(fetch, `${NEAR_BASE_URL}/attestation/report?${query}`, 4 * 1024 * 1024, attempt); }
+        catch { signal.throwIfAborted(); continue; }
+        if (!Array.isArray(response?.model_attestations)) continue;
+        for (const report of response.model_attestations) {
+          if (report?.model_name !== model) continue;
+          try { return { source: "near-gateway", nonce, evidence: nearReports(report, nonce) }; }
+          catch { /* Try another replica only before NVIDIA appraisal starts. */ }
+        }
+      }
+      throw new Unavailable(`none of ${candidates.length} models offered fresh evidence the GPU policy can admit`);
+    },
+  };
+}
+
 /** A NEAR model CVM's GPUs from the credential-free direct attestation of an endpoint in NEAR's public registry. */
 export function nearDirectSource(fetch: typeof globalThis.fetch = globalThis.fetch): GpuEvidenceSource {
   return {
@@ -98,16 +150,7 @@ export function nearDirectSource(fetch: typeof globalThis.fetch = globalThis.fet
       const found = await firstUsable(hosts, signal, async (host, attempt) => {
         const nonce = challenge();
         const report = await readJson(fetch, `https://${host}/v1/attestation/report?nonce=${nonce}&signing_algo=ed25519&include_tls_fingerprint=true`, 4 * 1024 * 1024, attempt);
-        if (report?.request_nonce !== nonce || typeof report.nvidia_payload !== "string" || report.nvidia_payload.length > 2 * 1024 * 1024) throw new Unavailable();
-        const payload = JSON.parse(report.nvidia_payload);
-        if (!payload || typeof payload !== "object" || Object.keys(payload).sort().join() !== "arch,evidence_list,nonce" || payload.nonce !== nonce ||
-            !Array.isArray(payload.evidence_list) || payload.evidence_list.length > MAX_GPUS) throw new Unavailable();
-        const evidence = payload.evidence_list.map((item: unknown) => {
-          if (!item || typeof item !== "object" || Object.keys(item).sort().join() !== "arch,certificate,evidence,nonce") throw new Unavailable();
-          return gpuEvidence(item, payload.arch, nonce);
-        });
-        if (!admissibleShape(evidence)) throw new Unavailable();
-        return { source: "near-direct", host, nonce, evidence };
+        return { source: "near-direct", host, nonce, evidence: nearReports(report, nonce) };
       }, 30000);
       if (!found) throw new Unavailable(`none of ${hosts.length} endpoints offered fresh evidence the GPU policy can admit`);
       return found;
