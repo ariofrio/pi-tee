@@ -337,6 +337,34 @@ func TestRejectsSignatureAndCollateralFailures(t *testing.T) {
 	}
 }
 
+func TestCRLAuthenticationIndependentOfReport(t *testing.T) {
+	x := newFixture(t, goodFields())
+	roots := testRoots(x.signer)
+	newList := buildCRL(t, x.signer, testNow.Add(-time.Minute), testNow.Add(time.Hour), x.signer.Ask.SerialNumber)
+	x.crl = newList
+	if _, err := appraise(x.input(), roots, testNow); err == nil || !strings.Contains(err.Error(), "ASK was revoked") {
+		t.Fatalf("expected an authenticated ASK revocation, got %v", err)
+	}
+	if err := authenticateCRL(newList, roots, testNow); err != nil {
+		t.Fatalf("a CRL that revokes the ASK must still advance the floor: %v", err)
+	}
+	if err := authenticateCRL(newList, pinnedRoots, testNow); err == nil {
+		t.Fatal("production ARK accepted a synthetic signature")
+	}
+	for _, at := range []time.Time{testNow.Add(-2 * time.Minute), testNow.Add(time.Hour)} {
+		if err := authenticateCRL(newList, roots, at); err == nil {
+			t.Fatal("accepted a CRL outside its validity window")
+		}
+	}
+	if err := authenticateCRL(append(bytes.Clone(newList), 0), roots, testNow); err == nil {
+		t.Fatal("accepted trailing bytes")
+	}
+	newList[len(newList)-1] ^= 1
+	if err := authenticateCRL(newList, roots, testNow); err == nil {
+		t.Fatal("accepted a tampered CRL")
+	}
+}
+
 func TestRejectInvalidInput(t *testing.T) {
 	good := newFixture(t, goodFields()).input()
 	raw, _ := json.Marshal(good)

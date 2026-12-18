@@ -6,7 +6,9 @@ Dependencies are fixed by [go.mod](go.mod)/[go.sum](go.sum): Tinfoil's go-sev-gu
 
 ## Input and output
 
-Read one JSON object from stdin with exactly these members; binary fields are canonical base64, `hostData` is 64 lowercase hex characters.
+With `--crl`, read a single DER CRL (at most 64 KiB) from stdin. [authenticateCRL()](verify.go) checks the issuer and signature against the pinned ARK-Turin, a nonnegative CRL number and `thisUpdate ≤ now < nextUpdate`. Exit 0 and print `crl-authenticated` only on success. This authenticates a rollback-floor input, **not** a report or the ASK: a valid CRL revoking the ASK must advance the floor too.
+
+Without arguments, read one JSON object from stdin with exactly these members; binary fields are canonical base64, `hostData` is 64 lowercase hex characters.
 
 | Member | Content |
 | --- | --- |

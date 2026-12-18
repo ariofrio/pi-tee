@@ -77,6 +77,16 @@ func run(reader io.Reader, writer io.Writer, now time.Time) int {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--crl" {
+		der, err := io.ReadAll(io.LimitReader(os.Stdin, maxInputBytes+1))
+		if err != nil || len(der) > maxInputBytes || authenticateCRL(der, pinnedRoots, time.Now()) != nil {
+			os.Exit(1)
+		}
+		if _, err := io.WriteString(os.Stdout, "crl-authenticated\n"); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) != 1 {
 		os.Exit(2)
 	}

@@ -101,6 +101,25 @@ func tcb(value uint64) [5]uint8 {
 	return [5]uint8{uint8(value >> 8), uint8(value >> 16), uint8(value >> 24), uint8(value >> 56), uint8(value)}
 }
 
+// authenticateCRL authenticates a rollback-floor input, not an endorsement
+// of the ASK. In particular an authentic revocation must pass this check.
+func authenticateCRL(der []byte, roots func() (*trust.AMDRootCerts, error), now time.Time) error {
+	crl, err := x509.ParseRevocationList(der)
+	if err != nil || !bytes.Equal(crl.Raw, der) || crl.Number == nil || crl.Number.Sign() < 0 ||
+		now.Before(crl.ThisUpdate) || !now.Before(crl.NextUpdate) {
+		return errors.New("invalid or stale CRL")
+	}
+	root, err := roots()
+	if err != nil {
+		return err
+	}
+	ark := root.ProductCerts.Ark
+	if !bytes.Equal(crl.RawIssuer, ark.RawSubject) {
+		return errors.New("unexpected CRL issuer")
+	}
+	return crl.CheckSignatureFrom(ark)
+}
+
 // appraise authenticates one raw SEV-SNP report to the pinned AMD root with a
 // supplied VCEK and CRL, then applies the hard minimum and production rules.
 // It returns only authenticated fields.
