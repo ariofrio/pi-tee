@@ -1,5 +1,5 @@
-import { getCollateral, INTEL_PCS_URL, verify, type Collateral } from "@phala/dcap-qvl";
-import { appraiseSnpReport, rateAuthenticatedTdxHost, TeeError, withAbort, type SnpReportVerifier } from "pi-tee-core";
+import { intel, INTEL_PCS_URL, Quote, verify, type getCollateral } from "@phala/dcap-qvl";
+import { appraiseSnpReport, IntelPcs, rateAuthenticatedTdxHost, TeeError, withAbort, type SnpReportVerifier } from "pi-tee-core";
 import type { TdxQuoteVerifier } from "@nearai/inference-sdk/node";
 import type { NearSnpEvidence } from "./dstack.js";
 
@@ -47,8 +47,11 @@ export function createNearCpuVerifier(options: {
     }
     if (!/^(?:[a-fA-F0-9]{2})+$/.test(quote)) throw new TeeError("TEE_CPU_POLICY_REJECTED");
     const bytes = Buffer.from(quote, "hex");
-    const collateral: Collateral = await withAbort((options.collateral ?? getCollateral)(INTEL_PCS_URL, bytes), signal);
+    const pcs = new IntelPcs({ signal });
+    const collateral = await withAbort(options.collateral
+      ? options.collateral(INTEL_PCS_URL, bytes) : pcs.dcap(Quote.parse(bytes), intel), signal);
     const checked = (options.verify ?? verify)(bytes, collateral, Math.floor(Date.now() / 1000));
+    await pcs.commit();
     const td = checked.report.asTd10();
     if (!td) throw new TeeError("TEE_CPU_POLICY_REJECTED");
     options.onRating(rateAuthenticatedTdxHost(checked.status, td.teeTcbSvn, collateral));

@@ -1,6 +1,7 @@
 import { Worker } from "node:worker_threads";
 import {
   TeeError,
+  IntelPcs,
   isNetworkFailure,
   upstreamFailure,
   readBoundedBody,
@@ -22,6 +23,7 @@ export async function openPrivatemodeTransport(options: {
 }): Promise<{ security: RouteSecurity; transport: SdkTransport }> {
   options.signal.throwIfAborted();
   const started = Date.now();
+  const pcs = new IntelPcs({ signal: options.signal });
   const worker = new Worker(
     new URL(
       import.meta.url.endsWith(".ts") ? "../dist/worker.js" : "./worker.js",
@@ -134,21 +136,26 @@ export async function openPrivatemodeTransport(options: {
             options.apiKey,
             ready && sent,
           );
-          const response = await (options.networkFetch ?? globalThis.fetch)(
-            request,
-            { redirect: "error", signal: options.signal },
-          ).catch((error: unknown) => {
-            if (isNetworkFailure(error)) upstream = { class: "connection failed" };
-            throw error;
-          });
-          if (!response.ok)
-            upstream = upstreamFailure(
-              "TEE_RESPONSE_REJECTED",
-              response.status,
-              new URL(request.url).pathname === "/v1/chat/completions"
-                ? "request"
-                : "evidence",
-            ).upstream;
+          const url = new URL(request.url);
+          const load = async () => {
+            const response = await (options.networkFetch ?? globalThis.fetch)(
+              request,
+              { redirect: "error", signal: options.signal },
+            ).catch((error: unknown) => {
+              if (isNetworkFailure(error)) upstream = { class: "connection failed" };
+              throw error;
+            });
+            if (!response.ok)
+              upstream = upstreamFailure(
+                "TEE_RESPONSE_REJECTED",
+                response.status,
+                url.pathname === "/v1/chat/completions" ? "request" : "evidence",
+              ).upstream;
+            return response;
+          };
+          const response = url.hostname === "api.trustedservices.intel.com"
+            ? await pcs.get(request.url, load)
+            : await load();
           if (disposed) {
             await response.body?.cancel();
             return;
@@ -187,7 +194,14 @@ export async function openPrivatemodeTransport(options: {
     })();
   });
   const result = await admitted;
-  if (Date.now() >= started + 60000) {
+  // Only the SDK's successful manufacturer verification can admit PCS downloads.
+  try {
+    await pcs.commit();
+  } catch {
+    dispose();
+    throw new TeeError("TEE_CPU_POLICY_REJECTED");
+  }
+  if (disposed || Date.now() >= started + 60000) {
     dispose();
     throw new TeeError("TEE_ATTESTATION_REJECTED");
   }

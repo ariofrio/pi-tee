@@ -13,6 +13,7 @@ export { NVIDIA_ARTIFACTS } from "./nvidia-artifacts.js";
 
 export * from "./security.js";
 export * from "./tdx-host.js";
+export * from "./intel-pcs.js";
 
 export * from "./nras.js";
 

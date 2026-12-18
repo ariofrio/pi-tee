@@ -1,6 +1,6 @@
 import { createHash, constants as cryptoConstants, verify as verifySignature, X509Certificate } from "node:crypto";
-import { constants, getCollateral, INTEL_PCS_URL, verify, type Collateral } from "@phala/dcap-qvl";
-import { rateAuthenticatedTdxHost, record, TeeError, withAbort } from "pi-tee-core";
+import { constants, intel, Quote, verify, type Collateral } from "@phala/dcap-qvl";
+import { IntelPcs, rateAuthenticatedTdxHost, record, TeeError, withAbort } from "pi-tee-core";
 
 export function base64(value: unknown, length?: number): Buffer {
   if (typeof value !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) throw new TeeError("TEE_ATTESTATION_REJECTED");
@@ -94,8 +94,11 @@ export async function verifyChutesInstance(value: unknown, publicKey: string, no
     if (end > quote.length || quote.subarray(end).some(byte => byte !== 0)) throw new Error();
     // DER encoding of the same Intel root pinned by pi-tee's Go verifier.
     if (createHash("sha256").update(constants.TRUSTED_ROOT_CA_DER).digest("hex") !== "44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3") throw new Error();
-    const collateral = await withAbort((seams.collateral ?? (q => getCollateral(INTEL_PCS_URL, q)))(quote), signal);
+    const pcs = new IntelPcs({ signal });
+    const collateral = await withAbort(seams.collateral
+      ? seams.collateral(quote) : pcs.dcap(Quote.parse(quote), intel), signal);
     const checked = (seams.verify ?? verify)(quote, collateral, Math.floor(Date.now() / 1000));
+    await pcs.commit();
     signal.throwIfAborted();
     const td = checked.report.asTd10();
     if (!td || !["UpToDate", "OutOfDate"].includes(checked.status) || Buffer.from(td.tdAttributes).toString("hex") !== "0000001000000000") throw new Error();
