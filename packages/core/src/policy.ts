@@ -77,6 +77,7 @@ export function parsePolicy(value = DEFAULT_POLICY): SecurityPolicy {
   const seen = new Set<string>();
   for (const setting of settings) {
     const [axis, choice, extra] = setting.split("=");
+    if (axis === "isolation") invalid("isolation is report-only and is not a policy threshold yet; /<provider> status shows each route's I level.");
     if (!axis || !choice || extra !== undefined || !Object.hasOwn(POLICY_VALUES, axis)) invalid(`Invalid setting '${setting}'.`);
     if (seen.has(axis)) invalid(`Duplicate ${axis} setting.`);
     seen.add(axis);

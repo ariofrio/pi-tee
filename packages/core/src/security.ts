@@ -10,7 +10,61 @@ export interface RouteSecurity {
   egress: 1 | 2 | 3;
   build?: 1 | 2 | 3 | 4;
   review?: 1 | 2 | 3;
+  /** Report-only isolation evidence; absent means I3. See isolationLevel(). */
+  isolationCriteria?: readonly IsolationCriterion[];
   observed: readonly string[];
+}
+
+/** Report-only I axis: whether limits hold if plaintext- or network-facing code is compromised. */
+export const ISOLATION_LEVELS = ["separated", "confined", "trusted-code"] as const;
+export const ISOLATION_CRITERIA = {
+  C1: "enumerated exposure",
+  C2: "engine network confinement",
+  C3: "kernel-enforced destinations",
+  C4: "separate front and gateway",
+  C5: "metadata channel",
+  C6: "key custody",
+  C7: "non-IP channels",
+  C8: "no unmeasured widening",
+  C9: "no runtime control path",
+} as const;
+export type IsolationCriterionId = keyof typeof ISOLATION_CRITERIA;
+export interface IsolationCriterion {
+  id: IsolationCriterionId;
+  status: "meets" | "partial" | "fails" | "unknown";
+  detail: string;
+}
+const CONFINED = ["C1", "C2", "C3", "C7", "C8"] as const;
+const STATUS_ORDER = ["meets", "partial", "fails", "unknown"] as const;
+
+/** I1 meets every criterion, I2 the confinement subset, I3 otherwise. Only
+ * measured enforcement in A1 code with verified CPU evidence can meet one;
+ * anything missing, duplicated with a weaker status or unknown does not. */
+export function isolationLevel(route: RouteSecurity): 1 | 2 | 3 {
+  const criteria = route.isolationCriteria;
+  if (!route.cpuVerified || route.code !== 1 || !criteria) return 3;
+  const meets = (id: IsolationCriterionId) => {
+    const entries = criteria.filter(c => c.id === id);
+    return entries.length > 0 && entries.every(c => c.status === "meets");
+  };
+  if ((Object.keys(ISOLATION_CRITERIA) as IsolationCriterionId[]).every(meets)) return 1;
+  return CONFINED.every(meets) ? 2 : 3;
+}
+
+function isolationGaps(route: RouteSecurity): string[] {
+  const level = isolationLevel(route);
+  const name = `I${level} ${ISOLATION_LEVELS[level - 1]}`;
+  const criteria = route.cpuVerified && route.code === 1 ? route.isolationCriteria : undefined;
+  if (!criteria) return [`${name}: isolation is not established; the client cannot establish confinement independently of trusted code (report-only; does not gate admission)`];
+  const summary = level === 1 ? "every isolation criterion is established from measured enforcement"
+    : level === 2 ? "kernel confinement of plaintext and key holders is established, but full separation of decrypting and network-facing code is not"
+    : "the client cannot establish confinement independently of trusted code";
+  return [`${name}: ${summary} (report-only; does not gate admission)`,
+    ...(Object.entries(ISOLATION_CRITERIA) as [IsolationCriterionId, string][]).map(([id, label]) => {
+      const entries = criteria.filter(c => c.id === id);
+      const weakest = entries.reduce<IsolationCriterion | undefined>((w, c) => !w || STATUS_ORDER.indexOf(c.status) > STATUS_ORDER.indexOf(w.status) ? c : w, undefined);
+      return `${id} ${label}: ${weakest ? `${weakest.status}${weakest.detail ? ` — ${weakest.detail}` : ""}` : "unknown — not established"}`;
+    })];
 }
 /** Adapter-owned request diagnostics; no security levels are implied. */
 export class RouteFailure extends TeeError {
@@ -80,6 +134,7 @@ export function assessRoute(policy: SecurityPolicy, route: RouteSecurity): Omit<
   if (route.gpu === 3) gaps.push("G3: no complete evidence shows all GPUs serving the request");
   if (route.egress === 2) gaps.push("X2: authorization metadata may leave; admitted code does not store plaintext");
   if (route.egress === 3) gaps.push("X3: bodies may leave or be stored; no verified handling limit");
+  gaps.push(...isolationGaps(route));
   if (route.code === 1) {
     gaps.push(route.build === 4 ? "B4: release is signed, workflow and runner are unchecked" : "B3: publisher workflow; independent reproduction is not established");
     if (route.review === 3) gaps.push("S3: no review window or pinned independent review");
@@ -95,6 +150,18 @@ export function compareRoutes(left: RouteSecurity, right: RouteSecurity): number
   return 0;
 }
 
+/** Each criterion takes its weakest component status; one component without criteria leaves none. */
+function weakestIsolation(components: readonly RouteSecurity[]): Pick<RouteSecurity, "isolationCriteria"> {
+  if (components.length === 0 || !components.every(c => c.isolationCriteria)) return {};
+  return { isolationCriteria: (Object.keys(ISOLATION_CRITERIA) as IsolationCriterionId[]).map(id => {
+    const entries = components.map(c => c.isolationCriteria!.filter(e => e.id === id));
+    if (entries.some(e => e.length === 0)) return { id, status: "unknown" as const, detail: "not established for every component" };
+    const all = entries.flat();
+    const status = STATUS_ORDER[Math.max(...all.map(e => STATUS_ORDER.indexOf(e.status)))]!;
+    return { id, status, detail: [...new Set(all.filter(e => e.status === status).map(e => e.detail))].join("; ") };
+  }) };
+}
+
 /** Every plaintext or key recipient contributes its weakest level. An empty
  * inventory cannot establish CPU verification or inherit a stronger component. */
 export function weakestRoute(route: string, provider: string, components: readonly RouteSecurity[]): RouteSecurity {
@@ -106,6 +173,7 @@ export function weakestRoute(route: string, provider: string, components: readon
     egress: Math.max(3 * Number(components.length === 0), ...components.map(c => c.egress)) as RouteSecurity["egress"],
     build: Math.max(4 * Number(components.length === 0), ...components.map(c => c.build ?? 4)) as RouteSecurity["build"],
     review: Math.max(3 * Number(components.length === 0), ...components.map(c => c.review ?? 3)) as RouteSecurity["review"],
+    ...weakestIsolation(components),
     observed: [...new Set(components.flatMap(c => c.observed))],
   };
 }

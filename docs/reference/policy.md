@@ -24,7 +24,7 @@ Public-build positions also default to `build=publisher-workflow,review=none`. A
 | verifier | `local`, `nras` |
 | appraisal | `per-request`, `reuse` |
 
-Only `build=publisher-workflow` and `review=none` are implemented. Other build/review values fail clearly as not yet supported, including `build=signed`. The Tinfoil router's authenticated release does not cover its hidden workers, so it gives no route-wide public admission. No current route is X1; bare `public-builds` therefore admits none.
+Only `build=publisher-workflow` and `review=none` are implemented. Other build/review values fail clearly as not yet supported, including `build=signed`. Isolation is [report-only](../security-model.md#isolation): status shows each route's I level, and `isolation=` is rejected rather than treated as a threshold. The Tinfoil router's authenticated release does not cover its hidden workers, so it gives no route-wide public admission. No current route is X1; bare `public-builds` therefore admits none.
 
 ## Forced values and categories
 
