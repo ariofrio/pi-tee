@@ -10,9 +10,21 @@ Previously [NEAR registered Direct first](https://github.com/ariofrio/pi-tee/blo
 
 Catalog overlap does not imply equivalent evidence. The [Gateway-only candidate](https://github.com/ariofrio/pi-tee/commit/4c84d09751056eeae76dca844dcc8a0b4cd7937a) selected H2 in a synthetic case where Direct could establish H1 and the policy admitted both. Removing Direct also costs the credential-free [evidence smoke](../../../scripts/live-near-gpu.ts) and the option to withhold credentials until socket approval.
 
-[Concurrent comparison](../../../packages/nearai/src/index.ts) keeps timely Direct H1 ahead of Gateway H2, preferring Gateway on ties. The two-second supplemental discovery cap leaves the shared catalog usable if the registry stalls. With Gateway available, one Direct budget across hosts caps the wait at the existing ten-second connection timeout or half the remaining request timeout, whichever is shorter. This reserves time for dispatch but cannot guarantee availability. A slower Direct H1 can be missed, and both paths can spend resources on collateral and GPU diagnostics. Neither thresholds nor verifiers change. [Credential boundary and diagnosis](../../providers/nearai.md).
+[Concurrent comparison](../../../packages/nearai/src/index.ts) keeps timely Direct H1 ahead of Gateway H2, preferring Gateway on ties. The two-second supplemental discovery cap leaves the shared catalog usable if the registry stalls. When both routes compete, each has up to 30 seconds or half the remaining request timeout, whichever is shorter. All Direct hosts share its budget. This reserves time for dispatch but cannot guarantee availability. A slower H1 on either route can be missed, and both paths can spend resources on collateral and GPU diagnostics. Neither thresholds nor verifiers change. [Credential boundary and diagnosis](../../providers/nearai.md).
 
 ## Validation
+
+### Bounded comparison and KDS cache
+
+At [089ac23](https://github.com/ariofrio/pi-tee/commit/089ac238e1293d46ec657d07af6cc625b24cac45), the [native dispatch regression](../../../tests/near-direct-discovery.test.ts) stalls Gateway evidence under a four-second timeout. Before the fix the request aborted without dispatch; now Gateway closes and Direct H1 sends once. [Synthetic KDS tests](../../../tests/snp-report.test.ts) hold the CRL or first verification open until the second appraisal joins. Instead of two downloads of each input, one VCEK and one CRL serve both reports; one verification fails and the other succeeds. Separate tests cover non-overlapping reports, chip and TCB separation, persistence after commit, refresh, signed expiry and rollback.
+
+**Prompt-free 1214 checks.** Linux x64, Node 24.22.1, [lockfile](../../../package-lock.json) SHA-256 `6f09bd59f22d45fab7ad465d6344851493997905fa0af024c4a665df73f055dd`. The harness opened and disposed both native transports concurrently with a 30-second limit, without inference or NRAS. At 21:54:45 UTC, starting with an empty cache, three distinct VCEK URLs and one Turin CRL returned HTTP 200. Direct qualified H1 in 5.94 seconds, Gateway H1 in 10.91 seconds. At 21:54:58 a separate process using that cache made no KDS requests; both qualified H1 again (7.60 and 13.20 seconds respectively). This does not establish sustained availability.
+
+A preliminary 20-second limit at 21:53:17 let Direct qualify H1 but cut off Gateway: a VCEK request received HTTP 429 with `Retry-After: 10` about 15 seconds into appraisal. The 30-second cap allows room for such a retry on long requests; a late 429 or short caller deadline can still preclude it. [Cache scope and revocation lag](../../reference/hardware-policy.md#amd-sev-snp).
+
+### Earlier dispatch and Pi tests
+
+These tests predate the two-sided comparison limit and the Intel and AMD disk caches. The concurrent client capped only Direct at ten seconds or half the remaining timeout. They do not qualify the new cache paths for inference.
 
 Concurrent client [cd7d3cc](https://github.com/ariofrio/pi-tee/commit/cd7d3cc305bee673b3a31285b852c483cee8cc5b); earlier Gateway-only client [aa9b1f0](https://github.com/ariofrio/pi-tee/commit/aa9b1f0b4bd519b9356e93b86af834d704925f14). Both: Linux x64, Node 24.22.1, Pi 1.0.4, `@nearai/inference-sdk` 0.1.0, `@phala/dcap-qvl` 0.6.3; [lockfile](../../../package-lock.json) SHA-256 `c53eb892eb611f5d80a958a51a4de421b14a0335599f84e3144ec2184d2bf215`.
 

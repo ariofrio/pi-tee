@@ -22,7 +22,7 @@ Each route owns one WebPKI-authenticated TLS 1.3 socket per request for fresh ev
 
 TEE-only visibility is the default: matching per-model metadata must declare attestation support; gateway transport requires `providerType: "vllm"`.
 
-In automatic mode the additional Direct discovery has up to two seconds within the catalog deadline. When Gateway is available, all Direct hosts together get up to ten seconds or half the remaining request timeout, whichever is shorter. A slow Direct host cannot extend that budget. If Direct times out, fails or disappears, Gateway still needs its own metadata and qualifying evidence. Gateway H2 can then win only if your policy permits it; set `host=current` to rule that out. Cancellation stops both appraisals.
+In automatic mode the additional Direct discovery has up to two seconds within the catalog deadline. When both routes are candidates, each gets up to 30 seconds or half the remaining request timeout, whichever is shorter. All Direct hosts share one budget. This leaves time for a qualifying session to send even if the other route stalls. [AMD KDS retries](../reference/support-limits.md) count against these limits; pins, single-route requests and independent ratings samples do not use the comparison limits. Neither route can win without its own qualifying evidence. If a slower H1 misses the deadline, H2 can win only if your policy permits it; set `host=current` to rule that out. Cancellation stops both appraisals.
 
 Library callers can pin `route: "gateway"` to skip Direct discovery entirely, or `route: "direct"` to keep the API key off Gateway. Pins never fall back and are not Pi settings.
 
