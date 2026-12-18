@@ -135,6 +135,29 @@ test("the Tinfoil helper's fixed inner code survives the public-build boundary",
     error.cause instanceof TeeError && /^TEE_/.test(error.cause.code));
 });
 
+for (const host of ["kdsintf.amd.com", "api.chutes.ai"]) {
+  for (const retry of [undefined, "not-a-date"]) {
+    test(`${host}: a 429 with ${retry ? "malformed" : "missing"} Retry-After stops only that host for the run`, async () => {
+      let now = 0;
+      const calls: number[] = [];
+      const limited = rateLimitedFetch(async input => {
+        calls.push(now);
+        if (new URL(String(input)).hostname !== host) return new Response();
+        return new Response(null, { status: 429, headers: retry ? { "retry-after": retry } : {} });
+      }, () => now, async ms => { now += ms; });
+      const requests = await Promise.allSettled([1, 2, 3].map(id => limited(`https://${host}/instances/${id}/evidence`)));
+      assert.deepEqual(calls, [0]);
+      assert.deepEqual(requests.map(r => r.status), ["fulfilled", "rejected", "rejected"]);
+      assert.equal(requests[0]!.status === "fulfilled" && requests[0]!.value.status, 429);
+      now += 60_000;
+      await assert.rejects(limited(`https://${host}/another-path`),
+        (error: unknown) => error instanceof TeeError && error.upstream?.class === "rate-limited");
+      assert.equal((await limited("https://api.github.com/other")).status, 200);
+      assert.deepEqual(calls, [0, 60_000]);
+    });
+  }
+}
+
 test("paces each evidence call, honors KDS Retry-After and stops at GitHub's remaining budget", async () => {
   let now = 0;
   const calls: number[] = [];

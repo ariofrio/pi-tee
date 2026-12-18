@@ -127,24 +127,25 @@ export async function ratingsReport(integrations: Integration[], credential: (pr
 // loops, retries and background GitHub lookups. Never synthesize evidence.
 export function rateLimitedFetch(network: typeof fetch, now = Date.now,
   wait = (ms: number, signal?: AbortSignal) => delay(ms, undefined, { signal })): typeof fetch {
-  const gates = new Map<string, { tail: Promise<void>; next: number }>();
+  const gates = new Map<string, { tail: Promise<void>; next: number; stopped: boolean }>();
   let github = 60;
   return async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
-    const chutes = url.hostname === "api.chutes.ai" && url.pathname.endsWith("/evidence");
+    const chutes = url.hostname === "api.chutes.ai";
     const gh = url.hostname === "api.github.com";
     if (!chutes && !gh && url.hostname !== "kdsintf.amd.com") return network(input, init);
     const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-    const gate = gates.get(url.hostname) ?? { tail: Promise.resolve(), next: 0 };
+    const gate = gates.get(url.hostname) ?? { tail: Promise.resolve(), next: 0, stopped: false };
     gates.set(url.hostname, gate);
     const request = gate.tail.then(async () => {
       signal?.throwIfAborted();
+      if (gate.stopped) throw new TeeError("TEE_ATTESTATION_REJECTED", undefined, { class: "rate-limited" });
       const pause = gate.next - now();
       if (pause > 2_147_483_647 || (gh && github <= 0)) throw new TeeError("TEE_PUBLIC_ARTIFACT_UNAVAILABLE");
       if (pause > 0) await wait(pause, signal);
       signal?.throwIfAborted();
       if (gh) github--;
-      if (chutes) gate.next = now() + 2050;
+      if (chutes && url.pathname.endsWith("/evidence")) gate.next = now() + 2050;
       const response = await network(input, init);
       const remaining = response.headers.get("x-ratelimit-remaining");
       if (gh && remaining && /^\d+$/.test(remaining)) github = Math.min(github, Number(remaining));
@@ -152,6 +153,7 @@ export function rateLimitedFetch(network: typeof fetch, now = Date.now,
         const retry = retryAfterMs(response.headers.get("retry-after"), now());
         if (retry !== undefined) gate.next = Math.max(gate.next, now() + retry);
         else if (gh) github = 0;
+        else if (response.status === 429) gate.stopped = true;
       }
       return response;
     });
