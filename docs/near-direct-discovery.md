@@ -1,6 +1,6 @@
 # NEAR direct model discovery
 
-[NEAR deprecated Direct](https://docs.near.ai/cloud/guides/direct-to-gateway.md); this discovery now runs only for [explicit library opt-ins](providers/nearai.md#discovery-and-diagnosis), not the Pi extension. The [sunset record](evidence/nearai/2026-12-18-direct-sunset.md) describes the change; the results below are historical.
+[NEAR deprecated Direct](https://docs.near.ai/cloud/guides/direct-to-gateway.md); in [automatic selection](providers/nearai.md#discovery-and-diagnosis) this discovery is time-limited and Gateway wins ties. The [sunset record](evidence/nearai/2026-12-18-direct-sunset.md) describes the change; the results below are historical.
 
 NEAR direct discovers candidates from the [OpenAI catalog](https://cloud-api.near.ai/v1/models), [capability catalog](https://cloud-api.near.ai/v1/model/list), and [endpoint registry](https://completions.near.ai/endpoints). A candidate must have tools and text output in the OpenAI catalog, matching attestation declarations in model metadata, tools in the capability catalog, and an exact canonical model ID in the registry. Registry-only models and aliases are ignored, as required by the [SDK's direct endpoint guide](https://github.com/nearai/inference-sdk/blob/main/js/docs/verification-guide.md#use-a-direct-model-endpoint).
 

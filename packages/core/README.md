@@ -5,7 +5,7 @@ Shared enforcement library for Pi provider extensions; not an extension and impo
 | API group | Symbols / adapter responsibility |
 | --- | --- |
 | Policy and admission | `parsePolicy`, `assessRoute`, `weakestRoute`, `compareRoutes`, `isolationLevel`: record only established levels, with isolation report-only; count all plaintext/key recipients |
-| Native provider | `createTeeProvider`, `TeeRouteDefinition`, `SdkTransport`: content-free candidate appraisal, owned transport/disposal, catalog publication and status; `fallbackFor` skips an unnecessary fallback when its preferred route qualifies |
+| Native provider | `createTeeProvider`, `TeeRouteDefinition`, `SdkTransport`: content-free candidate appraisal, owned transport/disposal, catalog publication and status; `parallelRoutes` appraises independent routes together, preserving registration order on ties. A `fallbackFor` dependency keeps appraisal sequential and skips the fallback if its preferred route qualifies |
 | [Ratings](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/ratings.md) | `discoverRatings`: live catalog IDs and independent prompt-free route appraisals, including fallbacks. No transport is returned. |
 | Payload/output | `guardChatFetch`, `authenticateResponse`: guard final converted payload after hooks; authenticate bounded output before exposing text/tools |
 | Owned TLS | `pinnedTlsFetch`, `webPkiTlsFetch`: actual-socket binding versus disclosed WebPKI metadata recipient, TLS 1.3 and one request |

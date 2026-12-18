@@ -4,7 +4,7 @@ Load `packages/nearai/dist/extension.js` from the [locked checkout](../quick-sta
 
 ## Routes and admission
 
-The Pi extension and `createNearProvider()` use **Gateway only**. [NEAR deprecated Direct](https://docs.near.ai/cloud/guides/direct-to-gateway.md) with support ending 2026-12-18. Keep your key and use a Gateway catalog model ID. The extension no longer queries the Direct registry or waits for per-model Direct hosts. If Gateway fails or does not qualify, the request stops.
+[NEAR deprecated Direct](https://docs.near.ai/cloud/guides/direct-to-gateway.md) with support ending 2026-12-18. Keep your key and use a Gateway catalog model ID. While Direct answers, Pi and `createNearProvider()` appraise both available routes concurrently and choose the strongest qualifying session, **Gateway on ties**. Even under `host=outdated-firmware`, Direct H1 beats Gateway H2 if it qualifies in time. Only the winner receives the prompt. There is no retry on another route after dispatch.
 
 Direct and SDK gateway routes remain A3/G3/X3. Fresh CPU evidence rates H1 or H2 using the [shared TDX floors](../reference/hardware-policy.md#intel-tdx) or, for AMD SEV-SNP evidence, the [shared SNP floors](../reference/hardware-policy.md#amd-sev-snp). For H1, the tightest policy is `trust-provider-and-host,host=current`; supported outdated instances require `host=outdated-firmware`. The default public-build policy admits no NEAR route.
 
@@ -22,12 +22,14 @@ Each route owns one WebPKI-authenticated TLS 1.3 socket per request for fresh ev
 
 TEE-only visibility is the default: matching per-model metadata must declare attestation support; gateway transport requires `providerType: "vllm"`.
 
-The library accepts `createNearProvider({ route: "with-direct" })` to opt into the old comparison while Direct answers. It appraises Direct first, then Gateway, and picks the strongest qualifying route (Direct on equal levels). Missing discovery or a failed Direct appraisal leaves Gateway eligible only on its own metadata and fresh evidence. This can delay requests until the caller's deadline. There is **no retry on another route after dispatch**. The existing `route: "direct"` pin remains Direct-only: it never sends the key to Gateway. Neither mode is a Pi setting.
+In automatic mode the additional Direct discovery has up to two seconds within the catalog deadline. When Gateway is available, all Direct hosts together get up to ten seconds or half the remaining request timeout, whichever is shorter. A slow Direct host cannot extend that budget. If Direct times out, fails or disappears, Gateway still needs its own metadata and qualifying evidence. Gateway H2 can then win only if your policy permits it; set `host=current` to rule that out. Cancellation stops both appraisals.
+
+Library callers can pin `route: "gateway"` to skip Direct discovery entirely, or `route: "direct"` to keep the API key off Gateway. Pins never fall back and are not Pi settings.
 
 Direct candidates are the intersection of tool-capable catalog models and the endpoint registry. Registry-only models are ignored, hostnames are strictly validated, and network discovery must complete before direct can be selected. Endpoint availability remains in memory; offline snapshots cannot restore direct endpoints. [Discovery implementation and dated qualification](../near-direct-discovery.md).
 
 `/nearai models all` shows labeled unsupported/unknown entries without enabling inference; `models tee` restores filtering. Non-TEE entries and unsupported Chutes declarations cannot dispatch through this SDK. NEAR-backed Chutes gateway plaintext is a distinct recipient, without an implemented client-to-Chutes path here; use the separate [Chutes adapter](chutes.md) with its own credentials.
 
-`/nearai status` identifies the Gateway-only default and reports actual levels, trust, gaps, commitments and route decisions. In a library integration with Direct enabled, the report also includes discovery and skipped endpoints. TLS/WebPKI rejection keeps its classified code separately from connection failure. Catalog visibility does not change policy. Use the shared [commands/settings](../reference/commands-settings.md) and [limits](../reference/support-limits.md).
+`/nearai status` reports actual levels, trust, gaps, commitments, route decisions, Direct discovery, skipped endpoints and appraisal timeouts. TLS/WebPKI rejection keeps its classified code separately from connection failure. Catalog visibility does not change policy. Use the shared [commands/settings](../reference/commands-settings.md) and [limits](../reference/support-limits.md).
 
 Commitments do not gate admission. The dated investigation records no contractual no-retention promise in ToS/DPA, source-level Responses transcript storage without TTL versus no Chat Completions transcript persistence (deployment unverified), a no-training promise/ISO 27001 listing without a public SOC 2 report, and incomplete Chutes sub-processor coverage. [Observation record](../evidence/nearai/commitments.md).

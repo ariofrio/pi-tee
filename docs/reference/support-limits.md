@@ -6,8 +6,8 @@ Use the locked Node 24 workspace and Pi 1.0.4. Local NVIDIA and Tinfoil CPU/rele
 | --- | --- |
 | Desktop WASM hosts and owned TLS transport | [Verifier CI](../../.github/workflows/wasm-verifiers.yml) covers Linux/macOS/Windows, x64/ARM64, Node and Bun; these checks do not send inference |
 | Tinfoil public direct and billing gateway | Node and Bun live Pi suites are recorded for the stated models/revisions in [evidence](../evidence/README.md#tinfoil) |
-| NEAR Direct (library opt-in), Chutes, Privatemode | Node/Bun adapter checks and sampled live suites are in [provider evidence](../evidence/README.md#other-providers) |
-| NEAR Gateway (default) | [Node live Pi suites](../evidence/nearai/2026-12-18-direct-sunset.md) and [earlier Node/Bun inference](../evidence/nearai/gateway-socket.md); no Bun-compiled Pi suite |
+| NEAR Direct (deprecated), Chutes, Privatemode | Node/Bun adapter checks and sampled live suites are in [provider evidence](../evidence/README.md#other-providers) |
+| NEAR Gateway | [Node live Pi suites](../evidence/nearai/2026-12-18-direct-sunset.md) and [earlier Node/Bun inference](../evidence/nearai/gateway-socket.md); no Bun-compiled Pi suite |
 | Tinfoil router | Uses the public-direct WASM verifier and owned transport; Node live appraisal and inference recorded in the [router appraisal record](../evidence/tinfoil/router-appraisal.md). No Bun-compiled Pi router suite has been run since the SDK was removed |
 | Android/Termux | Client target; emulator credential-free appraisal recorded in [portability evidence](../evidence/client/portable-verification.md). No Android live Pi suite was established |
 
@@ -19,6 +19,7 @@ Use the locked Node 24 workspace and Pi 1.0.4. Local NVIDIA and Tinfoil CPU/rele
 | Bounded plaintext response where enforced by shared response/EHBP guards | 8 MiB; NEAR buffers until signature authentication |
 | Encrypted/network response body | 32 MiB; owned HTTP framing additionally bounds headers/trailers and overhead |
 | Whole provider request | Default/max 600 seconds; a smaller caller timeout applies; [run()](../../packages/core/src/provider.ts) |
+| NEAR automatic selection | Direct discovery: up to 2 seconds within catalog refresh. With Gateway available, Direct appraisal across hosts: at most 10 seconds or half the remaining request timeout, whichever is shorter. [Selection](../providers/nearai.md#discovery-and-diagnosis) |
 | Tinfoil public direct discovery/appraisal | At most eight reachable candidates; 16 concurrent TCP probes, 3 seconds each; 120-second per-candidate cap; [selection](../../packages/tinfoil/src/public-session.ts) |
 | Tinfoil admission | Minimum of check +60 seconds, challenge +300 seconds and both witness timestamps +7 days; rechecked at dispatch/TLS handoff |
 | Tinfoil appraisal reuse | `appraisal=reuse` only: same route, model and policy, until 5 seconds before admission expiry; in memory, reusable only after a response body is read to a clean end with every frame authenticated; unavailable while its dispatch is unfinished; [selection](../../packages/tinfoil/src/public-session.ts) |
