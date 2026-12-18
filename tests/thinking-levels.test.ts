@@ -9,16 +9,19 @@ import { privatemodeCatalog, SHIPPED_CATALOG } from "../packages/privatemode/src
 type Level = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 
 /** The reasoning fields Pi serializes for a level, observed at the fetch seam. */
-async function sent(model: Model<"openai-completions">, level: Level) {
+async function sent(model: Model<"openai-completions">, level: Level, api: "simple" | "full" = "simple") {
   let body: Record<string, unknown> = {};
-  await openAICompletionsApi().streamSimple(model, normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] }), {
-    apiKey: "fixture-key", ...(level === "off" ? {} : { reasoning: level }),
-    fetch: async (input, init) => {
+  const context = normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] });
+  const options = {
+    apiKey: "fixture-key",
+    fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       body = await new Request(input, init).json() as Record<string, unknown>;
       return new Response('data: {"id":"fixture","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
         { headers: { "content-type": "text/event-stream" } });
     },
-  }).result();
+  };
+  if (api === "full") await openAICompletionsApi().stream(model, context, { ...options, ...(level === "off" ? {} : { reasoningEffort: level }) }).result();
+  else await openAICompletionsApi().streamSimple(model, context, { ...options, ...(level === "off" ? {} : { reasoning: level }) }).result();
   return { kwargs: body.chat_template_kwargs, effort: body.reasoning_effort };
 }
 
@@ -55,6 +58,26 @@ test("Pi offers only the extra-high levels a known template names", () => {
   assert.deepEqual(getSupportedThinkingLevels(chutes("moonshotai/Kimi-K3-TEE")), ["off", "minimal", "low", "medium", "high", "max"]);
   assert.deepEqual(getSupportedThinkingLevels(tinfoil("kimi-k3-1-pro")), ["off", "minimal", "low", "medium", "high", "max"]);
   assert.deepEqual(getSupportedThinkingLevels(chutes("Qwen/Qwen3.6-27B-TEE")), ["off", "minimal", "low", "medium", "high"]);
+});
+
+test("Pi's full API never sends an extra-high effort a known template does not name", async () => {
+  const cases: [Model<"openai-completions">, "xhigh" | "max", unknown][] = [
+    [chutes("Qwen/Qwen4-35B-A3B-TEE"), "max", on],
+    [chutes("Qwen/Qwen3.8-27B-TEE"), "max", on],
+    [chutes("moonshotai/Kimi-K3-TEE"), "xhigh", on],
+    [tinfoil("kimi-k3-1-pro"), "xhigh", undefined],
+  ];
+  for (const [model, level, kwargs] of cases) {
+    assert.deepEqual(await sent(model, level, "full"), { kwargs, effort: undefined }, `${model.id} ${level}`);
+  }
+  assert.deepEqual(await sent(chutes("Qwen/Qwen4-35B-A3B-TEE"), "xhigh", "full"), { kwargs: { ...on, reasoning_effort: "xhigh" }, effort: undefined });
+  // Inkling's templates accept max as an alias of xhigh, so the full API still sends it.
+  const inklingSmall = tinfoil("inkling-2-small", { effort_map: { high: "max", low: "low", medium: "high" },
+    params: { "/v1/chat/completions": { enable: { chat_template_kwargs: { reasoning_effort: "$EFFORT" } } } } });
+  for (const model of [chutes("thinkingmachines/Inkling-2-Mini-TEE"), chutes("thinkingmachines/Inkling-2-Small-TEE"), inklingSmall]) {
+    assert.deepEqual(await sent(model, "max", "full"), { kwargs: { reasoning_effort: "max" }, effort: undefined }, `${model.id} max`);
+    assert.ok(!getSupportedThinkingLevels(model).includes("max"), model.id);
+  }
 });
 
 test("Unknown and on/off-only reasoning models keep only the thinking switch", async () => {

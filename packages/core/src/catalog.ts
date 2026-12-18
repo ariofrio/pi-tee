@@ -38,17 +38,18 @@ export function thinkingSwitch() {
 
 const EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type Effort = typeof EFFORTS[number];
-type NativeEffort = { kwarg: "reasoning_effort" | "thinking_effort"; levels: readonly Effort[]; canDisable: boolean };
+type NativeEffort = { kwarg: "reasoning_effort" | "thinking_effort"; levels: readonly Effort[]; canDisable: boolean; aliases?: readonly Effort[] };
 
 /** Effort controls of open-weight chat templates, keyed by `templateFamily()`. Hosts
  * expose no template metadata, so these are read from the published templates; a
  * template that rejects or ignores other names cannot be probed safely. Models not
- * listed keep only the on/off switch. `canDisable` is false where the model always
+ * listed keep only the on/off switch. `aliases` are extra-high names the template
+ * accepts without Pi offering them as separate levels. `canDisable` is false where the model always
  * thinks, so a switch would only stop the host from separating the reasoning or select
  * a mode the model's developer does not support. */
 const NATIVE_EFFORT: Record<string, NativeEffort> = {
   "qwen3-8-27b": { kwarg: "reasoning_effort", levels: ["low", "medium", "xhigh"], canDisable: true },
-  // Its "off" effort is reached through the switch; the template rejects it alongside enable_thinking.
+  // Off uses the switch alone; non-off efforts conflict with enable_thinking=false.
   "qwen4-35b-a3b": { kwarg: "reasoning_effort", levels: ["low", "high", "xhigh"], canDisable: true },
   "glm-5-2": { kwarg: "reasoning_effort", levels: ["high", "max"], canDisable: true },
   "glm-5-3": { kwarg: "reasoning_effort", levels: ["low", "high", "max"], canDisable: false },
@@ -57,8 +58,8 @@ const NATIVE_EFFORT: Record<string, NativeEffort> = {
   "kimi-k3-1-pro": { kwarg: "thinking_effort", levels: ["low", "high", "max"], canDisable: false },
   // Its template reads no switch and defaults to "high"; "max" repeats "xhigh". Its "none"
   // effort still reasons, unseparated, in the answer.
-  "inkling-2-small": { kwarg: "reasoning_effort", levels: ["minimal", "low", "medium", "high", "xhigh"], canDisable: false },
-  "inkling-2-mini": { kwarg: "reasoning_effort", levels: ["minimal", "low", "medium", "high", "xhigh"], canDisable: false },
+  "inkling-2-small": { kwarg: "reasoning_effort", levels: ["minimal", "low", "medium", "high", "xhigh"], canDisable: false, aliases: ["max"] },
+  "inkling-2-mini": { kwarg: "reasoning_effort", levels: ["minimal", "low", "medium", "high", "xhigh"], canDisable: false, aliases: ["max"] },
 };
 
 function templateFamily(id: string) {
@@ -85,7 +86,13 @@ export function chatTemplateThinking(id: string, declaredSwitch?: Record<string,
   if (!native) return { chatTemplateKwargs: declaredSwitch ?? thinkingSwitch() };
   return {
     chatTemplateKwargs: { ...(native.canDisable ? declaredSwitch ?? thinkingSwitch() : {}), [native.kwarg]: { $var: "thinking.effort" } as const },
-    thinkingLevelMap: nativeEffortLevels(native.levels, native.canDisable ? undefined : native.levels[0]),
+    thinkingLevelMap: {
+      ...nativeEffortLevels(native.levels, native.canDisable ? undefined : native.levels[0]),
+      // Pi's full stream() API skips level clamping and would otherwise send these raw,
+      // so an extra-high name the template neither defines nor accepts sends no effort.
+      ...Object.fromEntries((["xhigh", "max"] as const)
+        .filter(level => !native.levels.includes(level) && !native.aliases?.includes(level)).map(level => [level, null])),
+    },
   };
 }
 
