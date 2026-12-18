@@ -61,6 +61,8 @@ export interface ProviderDefinition {
   modelVisibility?: ModelVisibility;
   /** Startup metadata only; never persist it or count it as a fresh discovery. */
   bootstrapCatalog?: readonly TeeCatalogModel[];
+  /** Reapply the canonical thinking map to top-level reasoning_effort after Pi hooks. */
+  clampTopLevelEffort?: boolean;
   catalogFetch?: typeof globalThis.fetch;
   availableModelIds?: readonly string[];
   openSdkTransport(options: { apiKey: string; signal: AbortSignal; model: TeeCatalogModel }): Promise<SdkTransport>;
@@ -401,6 +403,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
       checkEndpoint(baseUrl);
       const ownedFetch = captured.fetch;
       const fetch = guardChatFetch({
+        topLevelEfforts: definition.clampTopLevelEffort ? { ...canonical.thinkingLevelMap } : undefined,
         fetch: async (input, init) => {
           signal.throwIfAborted();
           if (requestEpoch !== policyEpoch || (admission && Date.now() >= admission.expiresAt) || expired(transport)) {

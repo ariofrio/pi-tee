@@ -1,3 +1,4 @@
+import type { ThinkingLevelMap } from "@earendil-works/pi-ai/compat";
 import { TeeError, upstreamFailure } from "./policy.js";
 
 export const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
@@ -130,7 +131,16 @@ function validateChat(body: unknown, model: string): asserts body is Record<stri
   }
 }
 
+// Pi's full stream API sends missing/null extra levels verbatim. Keep them
+// out of the picker, but round up (or saturate) on the wire like streamSimple.
+function wireEffort(map: ThinkingLevelMap, effort: unknown) {
+  if (effort === "none" || effort === "off") return map.off;
+  if (effort === "minimal" || effort === "low" || effort === "medium" || effort === "high") return map[effort];
+  if (effort === "xhigh" || effort === "max") return map[effort] ?? map.max ?? map.xhigh ?? map.high;
+}
+
 export function guardChatFetch(options: {
+  topLevelEfforts?: ThinkingLevelMap;
   fetch: typeof globalThis.fetch;
   endpoint: string;
   model: string;
@@ -147,6 +157,9 @@ export function guardChatFetch(options: {
       const bytes = await readBoundedBody(request.body, MAX_REQUEST_BYTES, options.signal);
       body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
       validateChat(body, options.model);
+      if (options.topLevelEfforts && body.reasoning_effort !== undefined) {
+        body.reasoning_effort = wireEffort(options.topLevelEfforts, body.reasoning_effort) ?? undefined;
+      }
     } catch {
       options.onRejection();
       throw new TeeError("TEE_REQUEST_REJECTED");

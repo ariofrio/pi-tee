@@ -62,6 +62,7 @@ export function createPrivatemodeProvider(
     policy: options.policy ?? resolvePolicy(process.env.PI_TEE_POLICY),
     assumptions: PRIVATEMODE_ASSUMPTIONS,
     bootstrapCatalog: privatemodeCatalog(SHIPPED_CATALOG),
+    clampTopLevelEffort: true,
     catalogFetch: async (input, init) => {
       const key = catalogAuth.getStore();
       if (!key) throw new TeeError("TEE_API_KEY_REQUIRED");

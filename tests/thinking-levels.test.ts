@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { getSupportedThinkingLevels, normalizeContext, openAICompletionsApi, type Model } from "@earendil-works/pi-ai/compat";
+import { createRatedTestProvider } from "./rated-provider.js";
 import { parseChutesCatalog } from "../packages/chutes/src/catalog.js";
 import { parseNearCatalog } from "../packages/nearai/src/catalog.js";
 import { parseTinfoilCatalog } from "../packages/tinfoil/src/catalog.js";
 import { privatemodeCatalog, SHIPPED_CATALOG } from "../packages/privatemode/src/catalog.js";
 
 type Level = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+function completion() {
+  return new Response('data: {"id":"fixture","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    { headers: { "content-type": "text/event-stream" } });
+}
 
 /** The reasoning fields Pi serializes for a level, observed at the fetch seam. */
 async function sent(model: Model<"openai-completions">, level: Level, api: "simple" | "full" = "simple") {
@@ -16,8 +22,7 @@ async function sent(model: Model<"openai-completions">, level: Level, api: "simp
     apiKey: "fixture-key",
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       body = await new Request(input, init).json() as Record<string, unknown>;
-      return new Response('data: {"id":"fixture","choices":[{"index":0,"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
-        { headers: { "content-type": "text/event-stream" } });
+      return completion();
     },
   };
   if (api === "full") await openAICompletionsApi().stream(model, context, { ...options, ...(level === "off" ? {} : { reasoningEffort: level }) }).result();
@@ -153,6 +158,42 @@ test("Privatemode uses only known top-level template efforts, including dated ch
     assert.deepEqual(getSupportedThinkingLevels(model), ["off"]);
     assert.deepEqual(await sent(model, "high", "full"), { kwargs: undefined, effort: undefined });
   }
+});
+
+test("Privatemode clamps the final top-level effort without exposing unsupported picker levels", async () => {
+  const tasks = ["generate", "tool_calling"];
+  const low = { supported: true };
+  const data = [
+    { id: "glm-5.3", tasks, capabilities: { effort: { supported: true, low } } },
+    { id: "deepseek-v4.1-flash-0101", tasks },
+    { id: "future", tasks },
+  ];
+  const sent: unknown[] = [];
+  const integration = createRatedTestProvider({
+    id: "privatemode", name: "Privatemode", baseUrl: "https://fixture.example/v1", apiKeyEnv: "FIXTURE_KEY",
+    policy: "trust-provider-and-host", assumptions: [], clampTopLevelEffort: true,
+    parseCatalog: privatemodeCatalog, catalogFetch: async () => Response.json({ data }),
+    openSdkTransport: async () => ({ fetch: async (input, init) => {
+      const body = await new Request(input, init).json() as Record<string, unknown>;
+      sent.push(body.reasoning_effort);
+      return completion();
+    } }),
+  });
+  await integration.initializeCatalog();
+  const [glm, deepseek, unknown] = integration.provider.getModels();
+  const context = normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] });
+  const options = { apiKey: "fixture-key" };
+  assert.deepEqual(getSupportedThinkingLevels(glm!), ["off", "minimal", "low", "medium", "high"]);
+  for (const level of ["xhigh", "max"] as const) {
+    await integration.provider.streamSimple(glm!, context, { ...options, reasoning: level }).result();
+    await integration.provider.stream(glm!, context, { ...options, reasoningEffort: level }).result();
+  }
+  await integration.provider.stream(deepseek!, context, { ...options, reasoningEffort: "xhigh" }).result();
+  await integration.provider.streamSimple(deepseek!, context, options).result();
+  const inject = (body: unknown) => ({ ...body as object, reasoning_effort: "max" });
+  await integration.provider.streamSimple(glm!, context, { ...options, onPayload: inject }).result();
+  await integration.provider.stream(unknown!, context, { ...options, onPayload: inject }).result();
+  assert.deepEqual(sent, ["low", "low", "low", "low", "max", "none", "low", undefined]);
 });
 
 test("Chutes DeepSeek-V4-Flash-0731 receives its serving profile's effort as a top-level field", async () => {

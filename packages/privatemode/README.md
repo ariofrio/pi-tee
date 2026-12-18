@@ -11,7 +11,7 @@ PI_TEE_POLICY=trust-provider-and-host,code=fixed-private \
   node_modules/.bin/pi -e packages/privatemode/dist/extension.js
 ```
 
-Run `/privatemode models refresh` after login. The authenticated catalog replaces the startup snapshot with all generation + tool-calling IDs. Aliases are selectable separately; a request uses one ID and the same manifest-gated mesh. [Token limits and reasoning controls](https://github.com/ariofrio/pi-tee/blob/main/docs/providers/privatemode.md#models-and-reasoning) are catalog and template claims, not evidence. Unknown templates use server defaults.
+Run `/privatemode models refresh` after login. The authenticated catalog replaces the startup snapshot with all generation + tool-calling IDs. Aliases are selectable separately; a request uses one ID and the same manifest-gated mesh. [Token limits and reasoning controls](https://github.com/ariofrio/pi-tee/blob/main/docs/providers/privatemode.md#models-and-reasoning) are catalog and template claims, not evidence. Both Pi streaming APIs clamp top-level effort after payload hooks; unknown templates use server defaults.
 
 The workspace [ratings report](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/ratings.md) requires credentialed live discovery and never substitutes the shipped catalog.
 
