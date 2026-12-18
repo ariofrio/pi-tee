@@ -12,6 +12,8 @@
     "typecheck": "npm run typecheck --workspaces --if-present && tsc --noEmit -p tsconfig.tests.json",
     "test": "node --import tsx --test tests/*.test.ts",
     "check": "npm run build && npm run typecheck && npm test",
+    "preratings": "npm run build",
+    "ratings": "node --import tsx scripts/ratings.ts",
     "smoke": "node --import tsx scripts/smoke.ts",
     "smoke:packages": "node --import tsx scripts/package-smoke.ts",
     "smoke:catalogs": "node --import tsx scripts/live-catalogs.ts",

@@ -11,6 +11,8 @@ PI_TEE_POLICY=trust-provider-and-host,code=fixed-private \
   node_modules/.bin/pi -e packages/privatemode/dist/extension.js
 ```
 
+The workspace [ratings report](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/ratings.md) requires credentialed live discovery and never substitutes the shipped catalog.
+
 Use `/login privatemode`; Pi's stored key wins over `PRIVATEMODE_API_KEY`. `/logout` removes it. `/privatemode status`, `/privatemode models refresh` and `/privatemode policy <setting>` use the [shared command contract](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/commands-settings.md). Policy changes abort active requests and are session-only.
 
 A2/H3/G3/X3. Exact manifest pins and fresh Coordinator/mesh key checks do not establish fresh workers, complete GPUs or metadata-only handling. Read the [provider guide](https://github.com/ariofrio/pi-tee/blob/main/docs/providers/privatemode.md) for admitting policies, exact credentials/plaintext recipients and diagnosis; [policy](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/policy.md) defines syntax/migration. Catalogs and earlier runs never authorize a new request.

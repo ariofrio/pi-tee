@@ -5,6 +5,7 @@ import {
 } from "@earendil-works/pi-ai/compat";
 import { describeUpstream, parsePolicy, resolveModelVisibility, resolvePolicy, TeeError, upstreamFailure, type SecurityPolicy, type ModelVisibility, type PolicyMode, type UpstreamCause } from "./policy.js";
 import { assessRoute, compareRoutes, RouteFailure, RouteRejection, ROUTE_AXES, type RouteSecurity, type RouteDecision } from "./security.js";
+import { entries } from "./catalog.js";
 import { guardChatFetch, isNetworkFailure, readBoundedBody } from "./transport.js";
 
 export interface SdkTransport {
@@ -100,6 +101,50 @@ export interface TeeRouteDefinition {
   /** Appraise without prompt content; return the transport owning the checked keys.
    * Core rechecks actual levels and disposes every losing candidate session. */
   openSession(options: { apiKey: string; signal: AbortSignal; model: TeeCatalogModel; policy: SecurityPolicy }): Promise<{ security: RouteSecurity; transport: SdkTransport; admission?: PublicBuildAdmission; notes?: readonly string[] }>;
+}
+
+export interface RatingsCatalog {
+  modelIds: string[];
+  routes: {
+    id: string;
+    potential: RouteSecurity;
+    appraise(id: string, mode: string, signal: AbortSignal): Promise<{ security: RouteSecurity; checkedAt: number }>;
+  }[];
+}
+
+/** Why a validated live catalog ID has no corresponding route candidate. */
+export class ModelUnavailable extends TeeError {
+  constructor(readonly reason: "catalog" | "availableModelIds" | "route.modelIds") {
+    super("TEE_MODEL_UNAVAILABLE");
+  }
+}
+
+function checkAdmission(admission: PublicBuildAdmission | undefined, canonical: TeeCatalogModel) {
+  if (admission) {
+    const now = Date.now();
+    if (admission.model !== canonical.id || !admission.profile || !/^[a-f0-9]{64}$/.test(admission.authorityPolicyDigest) ||
+      ![admission.workloadDigest, admission.platformDigest, admission.cvmManifestDigest, admission.imageDigest, admission.configDigest].every(value => /^[a-f0-9]{64}$/.test(value)) ||
+      !Number.isSafeInteger(admission.checkedAt) || !Number.isSafeInteger(admission.expiresAt) || admission.checkedAt > now + 1000 ||
+      now - admission.checkedAt > 300000 || admission.expiresAt <= now || admission.expiresAt > admission.checkedAt + 300000)
+      throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
+  }
+}
+
+function expired(transport: SdkTransport | undefined) {
+  const expires = transport?.expiresAt;
+  return expires !== undefined && (!Number.isSafeInteger(expires) || Date.now() >= expires);
+}
+
+function checkEndpoint(baseUrl: string) {
+  const endpoint = new URL(baseUrl);
+  if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
+      endpoint.pathname !== "/v1" || endpoint.href !== `${endpoint.origin}/v1`) throw new TeeError("TEE_REQUEST_REJECTED");
+}
+
+function evaluateSession(route: TeeRouteDefinition, requestPolicy: SecurityPolicy, security: RouteSecurity) {
+  const evaluated = assessRoute(requestPolicy, security);
+  if (security.route !== route.id) { evaluated.accepted = false; evaluated.reason = "Adapter returned a different route identity"; }
+  return evaluated;
 }
 
 const FOUR_HOURS = 4 * 60 * 60 * 1000;
@@ -255,9 +300,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
       signal.throwIfAborted();
       if (!definition.routes && requestMode === "public-builds" && publicProfiles.length === 0) throw new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
       if (!definition.routes && requestMode === "public-builds" && requestPolicy.egress === "none") throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
-      const canonical = catalog.find((entry) => entry.id === requested.id);
-      if (!canonical || requested.provider !== definition.id || (definition.availableModelIds && !definition.availableModelIds.includes(canonical.id))) throw new TeeError("TEE_MODEL_UNAVAILABLE");
-      if (definition.requireDeclaredTee && canonical.teeCapability !== "declared") throw new TeeError("TEE_MODEL_ATTESTATION_UNAVAILABLE");
+      const canonical = canonicalModel(catalog, requested);
       if (requestMode === "trust-provider-and-host" && !transportAvailable(canonical)) throw new TeeError("TEE_MODEL_TRANSPORT_UNAVAILABLE");
       if (!options?.apiKey) throw new TeeError("TEE_API_KEY_REQUIRED");
       let captured: { baseUrl?: string; fetch: typeof globalThis.fetch };
@@ -278,8 +321,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
             }
             try {
               const session = await route.openSession({ apiKey: options.apiKey, signal, model: structuredClone(canonical), policy: requestPolicy });
-              const evaluated = assessRoute(requestPolicy, session.security);
-              if (session.security.route !== route.id) { evaluated.accepted = false; evaluated.reason = "Adapter returned a different route identity"; }
+              const evaluated = evaluateSession(route, requestPolicy, session.security);
               decisions.push({ ...evaluated, picked: false, notes: session.notes });
               if (session.security.route !== route.id || !evaluated.accepted) session.transport.dispose?.();
               else sessions.push(session);
@@ -299,14 +341,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
           if (!picked) throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
           transport = picked.transport;
           admission = picked.admission && Object.freeze(structuredClone(picked.admission));
-          if (admission) {
-            const now = Date.now();
-            if (admission.model !== canonical.id || !admission.profile || !/^[a-f0-9]{64}$/.test(admission.authorityPolicyDigest) ||
-              ![admission.workloadDigest, admission.platformDigest, admission.cvmManifestDigest, admission.imageDigest, admission.configDigest].every(value => /^[a-f0-9]{64}$/.test(value)) ||
-              !Number.isSafeInteger(admission.checkedAt) || !Number.isSafeInteger(admission.expiresAt) || admission.checkedAt > now + 1000 ||
-              now - admission.checkedAt > 300000 || admission.expiresAt <= now || admission.expiresAt > admission.checkedAt + 300000)
-              throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
-          }
+          checkAdmission(admission, canonical);
           captured = { baseUrl: transport.baseUrl, fetch: transport.fetch };
           for (const decision of decisions.filter(d => d.accepted)) {
             decision.picked = decision.route === picked.security.route;
@@ -342,14 +377,12 @@ export function createTeeProvider(definition: ProviderDefinition) {
       }
       signal.throwIfAborted();
       const baseUrl = captured.baseUrl ?? definition.baseUrl;
-      const endpoint = new URL(baseUrl);
-      if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
-          endpoint.pathname !== "/v1" || endpoint.href !== `${endpoint.origin}/v1`) throw new TeeError("TEE_REQUEST_REJECTED");
+      checkEndpoint(baseUrl);
       const ownedFetch = captured.fetch;
       const fetch = guardChatFetch({
         fetch: async (input, init) => {
           signal.throwIfAborted();
-          if (requestEpoch !== policyEpoch || (admission && Date.now() >= admission.expiresAt) || (transport?.expiresAt !== undefined && (!Number.isSafeInteger(transport.expiresAt) || Date.now() >= transport.expiresAt))) {
+          if (requestEpoch !== policyEpoch || (admission && Date.now() >= admission.expiresAt) || expired(transport)) {
             rejection = "TEE_PUBLIC_SESSION_REJECTED";
             throw new TeeError(rejection);
           }
@@ -404,6 +437,14 @@ export function createTeeProvider(definition: ProviderDefinition) {
     },
   };
 
+  function canonicalModel(models: readonly TeeCatalogModel[], requested: { id: string; provider: string }) {
+    const canonical = models.find(entry => entry.id === requested.id);
+    if (!canonical || requested.provider !== definition.id) throw new ModelUnavailable("catalog");
+    if (definition.availableModelIds && !definition.availableModelIds.includes(canonical.id)) throw new ModelUnavailable("availableModelIds");
+    if (definition.requireDeclaredTee && canonical.teeCapability !== "declared") throw new TeeError("TEE_MODEL_ATTESTATION_UNAVAILABLE");
+    return canonical;
+  }
+
   function routeAvailable(route: TeeRouteDefinition, model: TeeCatalogModel) {
     return (!route.modelIds || route.modelIds.includes(model.id)) && (route.available?.(model) ?? model.sdkTransportAvailable !== false);
   }
@@ -445,18 +486,53 @@ export function createTeeProvider(definition: ProviderDefinition) {
     }
   }
 
-  async function fetchCatalog(signal: AbortSignal) {
+  async function fetchCatalog(signal: AbortSignal, observe?: (value: unknown) => void) {
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(8000)]);
     const response = await (definition.catalogFetch ?? globalThis.fetch)(`${definition.baseUrl}/models`, { signal: bounded, redirect: "error" });
-    if (!response.ok) throw new TeeError("TEE_CATALOG_FAILED");
+    if (!response.ok) {
+      void response.body?.cancel().catch(() => undefined);
+      throw upstreamFailure("TEE_CATALOG_FAILED", response.status, "evidence");
+    }
     const bytes = await readBoundedBody(response.body, 2 * 1024 * 1024, bounded);
-    return structuredClone(await definition.parseCatalog(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)), {
+    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    observe?.(value);
+    return structuredClone(await definition.parseCatalog(value, {
       fetch: definition.catalogFetch ?? globalThis.fetch, signal: bounded,
     }));
   }
 
   return {
     provider,
+    /** Independent prompt-free samples, including otherwise skipped fallbacks.
+     * Never return a transport or publish this catalog as a Pi snapshot. */
+    async discoverRatings(apiKey: string | undefined, signal: AbortSignal): Promise<RatingsCatalog> {
+      let modelIds: string[] = [];
+      const models = await fetchCatalog(signal, value => { modelIds = entries(value).map(raw => raw.id as string); });
+      const routes = (definition.routes ?? []).map(route => ({
+        id: route.id, potential: structuredClone(route.potential),
+        async appraise(id: string, mode: string, signal: AbortSignal) {
+          signal.throwIfAborted();
+          const model = canonicalModel(models, { id, provider: definition.id });
+          if (route.modelIds && !route.modelIds.includes(id)) throw new ModelUnavailable("route.modelIds");
+          if (!routeAvailable(route, model)) throw new TeeError("TEE_MODEL_TRANSPORT_UNAVAILABLE");
+          if (!apiKey) throw new TeeError("TEE_API_KEY_REQUIRED");
+          const policy = parsePolicy(mode);
+          if (policy.verifier !== "local" || policy.appraisal !== "per-request") throw new TeeError("TEE_POLICY_INVALID");
+          if (!assessRoute(policy, route.potential).accepted) throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
+          const session = await route.openSession({ apiKey, signal, model: structuredClone(model), policy });
+          try {
+            signal.throwIfAborted();
+            if (session.security.route !== route.id) throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
+            if (!evaluateSession(route, policy, session.security).accepted) throw new RouteRejection(session.security);
+            checkAdmission(session.admission, model);
+            checkEndpoint(session.transport.baseUrl ?? definition.baseUrl);
+            if (expired(session.transport)) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
+            return { security: structuredClone(session.security), checkedAt: session.admission?.checkedAt ?? Date.now() };
+          } finally { session.transport.dispose?.(); }
+        },
+      }));
+      return { modelIds, routes };
+    },
     async initializeCatalog(signal = AbortSignal.timeout(8000)) {
       try { catalog = await fetchCatalog(signal); }
       catch { report.catalogError = "TEE_CATALOG_FAILED"; throw new TeeError("TEE_CATALOG_FAILED"); }

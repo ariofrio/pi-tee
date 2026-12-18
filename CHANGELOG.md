@@ -4,6 +4,7 @@
 
 ### Added
 
+- [Live ratings JSON](docs/reference/ratings.md) samples every live catalog ID and registered route without inference. The report distinguishes verified default-policy admission from weaker approvals, unsupported models and failed appraisals. Synthetic tests cover discovery, disposal without dispatch, policy and session checks, failure redaction and rate limits.
 - Four separate Pi extensions: NEAR AI, Tinfoil, Chutes and Privatemode, with native API-key login, discovery, tools, reasoning, usage and cancellation. Packages remain unpublished. [Provider guide](docs/providers.md).
 - Tinfoil public direct workers for Gemma 4 31B, DeepSeek V4.1 Flash and GLM-5.3, plus a DeepSeek/GLM billing-relay fallback. Fresh public release/runtime/key, CPU and serving-GPU checks precede inference; direct is preferred. [Serving contract](docs/contracts/tinfoil-public-builds.md).
 - Hash-checked local WASM verifiers, isolated workers, owned TLS transport and six desktop Node/Bun host checks; no user-installed compiler/container. Android emulator results have a narrower credential-free scope. [Support](docs/reference/support-limits.md), [evidence](docs/evidence/README.md).

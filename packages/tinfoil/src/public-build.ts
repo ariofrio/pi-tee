@@ -14,6 +14,12 @@ export const isReleaseTag = (tag: unknown): tag is string => typeof tag === "str
   /^v(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(tag);
 
 const parseJson = (bytes: string | Uint8Array): any => JSON.parse(typeof bytes === "string" ? bytes : new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+// Keep only the helper's fixed failure code, never helper output or assertion values.
+function helperRejection(stdout: string) {
+  const code = parseJson(stdout).failure;
+  return new TeeError(typeof code === "string" && /^TEE_[A-Z0-9_]{1,96}$/.test(code) ? code : "TEE_PUBLIC_BUILD_REJECTED");
+}
+
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
 // Process-local, bounded cache: no persistent evidence, credentials or keys.
@@ -147,7 +153,7 @@ export async function verifyPublicBuildArtifacts(options: {
     const hit = key && cache?.get(key, 16384);
     if (hit) return parseJson(hit);
     const result = await runPublicBuildHelper(input, args, signal);
-    if (result.code !== 0) throw new TeeError("TEE_PUBLIC_BUILD_REJECTED");
+    if (result.code !== 0) throw helperRejection(result.stdout);
     const value = parseJson(result.stdout);
     if (key) cache?.put(key, Buffer.from(result.stdout));
     return value;
@@ -179,7 +185,7 @@ export async function verifyPublicBuildArtifacts(options: {
         break;
       }
       assert(verified, "TEE_PLATFORM_REFERENCE_REJECTED");
-    } else throw new TeeError("TEE_PUBLIC_BUILD_REJECTED");
+    } else throw helperRejection(first.stdout);
     assert(verified.cpuVerified === true && verified.publicBuildVerified === true && verified.inferenceQualified === false, "TEE_PUBLIC_BUILD_REJECTED");
     assert.equal(verified.repo, repo);
     assert(isReleaseTag(verified.tag));
@@ -329,7 +335,10 @@ export async function verifyPublicBuildArtifacts(options: {
     cache?.clear();
     signal.throwIfAborted();
     if (error instanceof TeeError && error.code === "TEE_PUBLIC_ARTIFACT_UNAVAILABLE") throw new TeeError(error.code, undefined, error.upstream);
-    throw new TeeError("TEE_PUBLIC_BUILD_REJECTED");
+    const rejected = new TeeError("TEE_PUBLIC_BUILD_REJECTED");
+    const code = error instanceof TeeError ? error.code : error instanceof assert.AssertionError ? error.message : undefined;
+    if (code && code !== rejected.code && /^TEE_[A-Z0-9_]{1,96}$/.test(code)) rejected.cause = new TeeError(code);
+    throw rejected;
   }
 }
 

@@ -132,5 +132,10 @@ export function createPrivatemodeProvider(
       ? catalogAuth.run(key, () => refresh(context))
       : refresh(context);
   };
+  const discover = integration.discoverRatings;
+  integration.discoverRatings = async (key, signal) => {
+    if (!key) throw new TeeError("TEE_API_KEY_REQUIRED");
+    return catalogAuth.run(key, () => discover(key, signal));
+  };
   return integration;
 }
