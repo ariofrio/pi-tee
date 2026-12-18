@@ -11,7 +11,7 @@ export async function openDirectNearTransport(apiKey: string, signal: AbortSigna
   cpu?: Pick<Parameters<typeof createNearCpuVerifier>[0], "collateral" | "verify" | "snpFetch" | "snpVerify">;
   channel?: Pick<NearDirectChannel, "request" | "fetch" | "approve" | "close">;
   runNvidiaVerifier?: typeof runNvidiaVerifier;
-} = {}): Promise<SdkTransport & { security: RouteSecurity }> {
+} = {}, comparison?: AbortSignal): Promise<SdkTransport & { security: RouteSecurity }> {
   if (!NEAR_DIRECT_HOST.test(target.hostname)) throw new TeeError("TEE_REQUEST_REJECTED");
   const { DirectAttestationClient, DirectInferenceClient } = await import("@nearai/inference-sdk/node");
   signal.throwIfAborted();
@@ -21,7 +21,7 @@ export async function openDirectNearTransport(apiKey: string, signal: AbortSigna
   const hostRatings: NearHostRating[] = [];
   const observed: string[] = [];
   const snp = new NearSnpEvidence();
-  const tdxQuote = createNearCpuVerifier({ ...seams.cpu, signal, snp, onRating: rating => hostRatings.push(rating) });
+  const tdxQuote = createNearCpuVerifier({ ...seams.cpu, signal, comparison, snp, onRating: rating => hostRatings.push(rating) });
   const appraisals = new Map<string, Promise<string[]>>();
   class BoundEvidence extends DirectAttestationClient {
     override fetchModelAttestations() {

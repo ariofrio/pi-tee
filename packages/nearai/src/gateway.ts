@@ -15,13 +15,13 @@ export interface NearGatewaySeams {
  * The SDK's gateway protocol on one owned socket: the TLS key the gateway quote binds is the
  * connection that carries model evidence, the sealed request and its signature.
  */
-export async function openNearGatewayTransport(apiKey: string, signal: AbortSignal, model: string, seams: NearGatewaySeams = {}): Promise<SdkTransport & { security: RouteSecurity }> {
+export async function openNearGatewayTransport(apiKey: string, signal: AbortSignal, model: string, seams: NearGatewaySeams = {}, comparison?: AbortSignal): Promise<SdkTransport & { security: RouteSecurity }> {
   const { AttestationClient, InferenceClient } = await import("@nearai/inference-sdk/node");
   signal.throwIfAborted();
   const channel = seams.channel ?? new NearDirectChannel(new URL(NEAR_BASE_URL).origin, signal, {}, { gatewayModel: model });
   const ratings: NearHostRating[] = [], observed: string[] = [];
   const snp = new NearSnpEvidence();
-  const tdxQuote = createNearCpuVerifier({ ...seams.cpu, signal, snp, onRating: rating => ratings.push(rating) });
+  const tdxQuote = createNearCpuVerifier({ ...seams.cpu, signal, comparison, snp, onRating: rating => ratings.push(rating) });
   class ChannelEvidence extends AttestationClient {
     protected override async requestGatewayAttestation(request: Request) {
       const result = await channel.request(request);

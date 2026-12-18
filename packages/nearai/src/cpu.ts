@@ -23,6 +23,7 @@ export function createNearCpuVerifier(options: {
   collateral?: typeof getCollateral;
   verify?: typeof verify;
   snp?: NearSnpEvidence;
+  comparison?: AbortSignal;
   snpFetch?: typeof globalThis.fetch;
   snpVerify?: SnpReportVerifier;
 }): TdxQuoteVerifier {
@@ -32,7 +33,7 @@ export function createNearCpuVerifier(options: {
     const snp = options.snp?.get(quote);
     if (snp) {
       let appraisal = appraisals.get(quote);
-      if (!appraisal) appraisals.set(quote, appraisal = appraiseSnpReport(snp.report, snp.hostData, { signal, fetch: options.snpFetch, verify: options.snpVerify }));
+      if (!appraisal) appraisals.set(quote, appraisal = appraiseSnpReport(snp.report, snp.hostData, { signal, comparison: options.comparison, fetch: options.snpFetch, verify: options.snpVerify }));
       const { authenticated, host, observed } = await appraisal;
       // The verifier authenticated HOST_DATA as this launch configuration's hash; the report's
       // REPORT_DATA must be the one dstack's envelope presents.

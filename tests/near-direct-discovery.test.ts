@@ -181,6 +181,25 @@ test("NEAR appraises concurrently, prefers Direct H1 to Gateway H2 and breaks ti
   }
 });
 
+test("a stalled Gateway closes before Direct H1 dispatches once within the caller deadline", async () => {
+  const seam = await evidenceSeams(1);
+  const integration = createNearProvider({ policy: "trust-provider-and-host,host=current",
+    catalogFetch: discovery([raw(glm)]), directSeams: seam.directSeams,
+    gatewaySeams: { channel: {
+      request: () => new Promise<never>(() => {}),
+      fetch: async () => { seam.sends.push("gateway"); throw Error(); },
+      approve() {}, close() { seam.sends.push("gateway closed"); },
+    } },
+  });
+  await integration.initializeCatalog();
+  const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context,
+    { apiKey: "synthetic-key", timeoutMs: 4000 }).result();
+  assert.notEqual(result.stopReason, "aborted");
+  assert.deepEqual(seam.sends, ["gateway closed", "glm-5-3-flash.completions.near.ai"]);
+  assert.equal(seam.closed.length, 1);
+  assert.match(formatProviderReport(integration.getReport()), /Gateway appraisal budget exhausted/);
+});
+
 test("slow Direct hosts share a budget and close before the qualifying Gateway sends within the caller deadline", async () => {
   const events: string[] = [];
   const hosts = ["slow", "later"].map(name => ({ domain: name + ".completions.near.ai", models: [glm] }));

@@ -1,6 +1,6 @@
 import {
   assessRoute, compareRoutes, RouteFailure, RouteRejection, createTeeProvider, describeUpstream, resolveModelVisibility, resolvePolicy, TeeError, upstreamFailure,
-  type ModelVisibility, type UpstreamCause, type PolicyMode, type ProviderDefinition, type RouteSecurity, type TeeRouteDefinition,
+  withAbort, type ModelVisibility, type UpstreamCause, type PolicyMode, type ProviderDefinition, type RouteSecurity, type TeeRouteDefinition,
 } from "pi-tee-core";
 import { NEAR_BASE_URL } from "./catalog.js";
 import { openNearGatewayTransport, type NearGatewaySeams } from "./gateway.js";
@@ -60,6 +60,12 @@ function directFailureReason(error: unknown, timedOut: boolean): string {
   return timedOut || transportFailed ? "unreachable (transport unavailable)" : "evidence rejected";
 }
 
+// Allow a KDS Retry-After of up to 15s on longer requests, but always
+// reserve at least half the remaining request time for dispatch.
+function comparisonBudget(remainingMs: number | undefined, competing: boolean) {
+  return remainingMs === undefined || !competing ? Infinity : Math.min(30_000, remainingMs / 2);
+}
+
 export function createNearProvider(options: {
   policy?: PolicyMode;
   /** Compare both routes by default, or pin one for qualification. */
@@ -105,15 +111,28 @@ export function createNearProvider(options: {
     parallelRoutes: true,
     routes: [
       ...(route === "direct" ? [] : [{ id: "near-gateway", potential: { ...potential, route: "near-gateway" },
-        openSession: async ({ apiKey, signal, model }: { apiKey: string; signal: AbortSignal; model: { id: string } }) => {
+        openSession: async ({ apiKey, signal, model, remainingMs }: Parameters<TeeRouteDefinition["openSession"]>[0]) => {
           assertNearRuntime();
-          const transport = options.openSdkTransport ? await options.openSdkTransport({ apiKey, signal, model: model as import("pi-tee-core").TeeCatalogModel }) as import("pi-tee-core").SdkTransport & { security?: import("pi-tee-core").RouteSecurity } : await openNearGatewayTransport(apiKey, signal, model.id, options.gatewaySeams).catch((error: unknown) => {
-            const cause = nearUpstream(error);
-            if (!cause || signal.aborted || error instanceof RouteRejection || (error instanceof TeeError && error.upstream)) throw error;
-            throw new TeeError(error instanceof TeeError ? error.code : "TEE_ATTESTATION_REJECTED", undefined, cause);
-          });
-          if (!transport.security) { transport.dispose?.(); throw new TeeError("TEE_ATTESTATION_REJECTED"); }
-          return { security: transport.security, transport };
+          const budget = comparisonBudget(remainingMs, !route && directEndpoints.has(model.id));
+          const probe = new AbortController();
+          const timer = Number.isFinite(budget) ? setTimeout(() => probe.abort(), budget) : undefined;
+          const bounded = AbortSignal.any([signal, probe.signal]);
+          try {
+            const opening = options.openSdkTransport
+              ? options.openSdkTransport({ apiKey, signal: bounded, model }) as Promise<import("pi-tee-core").SdkTransport & { security?: RouteSecurity }>
+              : openNearGatewayTransport(apiKey, bounded, model.id, options.gatewaySeams, Number.isFinite(budget) ? signal : undefined);
+            const transport = await withAbort(opening, probe.signal).catch((error: unknown) => {
+              if (probe.signal.aborted) {
+                void opening.then(late => late.dispose?.()).catch(() => undefined);
+                throw new RouteFailure("near-gateway", "TEE_ATTESTATION_REJECTED", ["Gateway appraisal budget exhausted."]);
+              }
+              const cause = nearUpstream(error);
+              if (!cause || signal.aborted || error instanceof RouteRejection || (error instanceof TeeError && error.upstream)) throw error;
+              throw new TeeError(error instanceof TeeError ? error.code : "TEE_ATTESTATION_REJECTED", undefined, cause);
+            });
+            if (!transport.security) { transport.dispose?.(); throw new TeeError("TEE_ATTESTATION_REJECTED"); }
+            return { security: transport.security, transport };
+          } finally { clearTimeout(timer); }
         },
       }]),
       ...(route === "gateway" ? [] : [{ id: "near-direct", potential: { ...potential, route: "near-direct" }, modelIds: directModelIds, available: () => true,
@@ -122,8 +141,7 @@ export function createNearProvider(options: {
           const directNotes: string[] = [];
           // Bound all Direct probes together when Gateway can serve this model.
           // Only the current probe is cancelled, never a session already admitted.
-          const deadline = remainingMs === undefined || route === "direct" || model.sdkTransportAvailable === false ? Infinity
-            : performance.now() + Math.min(10_000, remainingMs / 2);
+          const deadline = performance.now() + comparisonBudget(remainingMs, !route && model.sdkTransportAvailable !== false);
           let upstream: UpstreamCause | undefined;
           let picked: Awaited<ReturnType<typeof openDirectNearTransport>> | undefined;
           let rejected: RouteSecurity | undefined;
@@ -136,7 +154,7 @@ export function createNearProvider(options: {
               const timer = Number.isFinite(remaining) ? setTimeout(() => probe.abort(), remaining) : undefined;
               const bounded = AbortSignal.any([signal, AbortSignal.timeout(120_000), probe.signal]);
               let transport: Awaited<ReturnType<typeof openDirectNearTransport>>;
-              try { transport = await openDirectNearTransport(apiKey, bounded, target, options.directSeams?.(target)); }
+              try { transport = await openDirectNearTransport(apiKey, bounded, target, options.directSeams?.(target), Number.isFinite(deadline) ? signal : undefined); }
               catch (error) {
                 signal.throwIfAborted();
                 if (probe.signal.aborted) { directNotes.push(`${hostname}: skipped (Direct appraisal budget exhausted).`); break; }
