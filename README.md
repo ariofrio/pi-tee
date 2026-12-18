@@ -18,8 +18,8 @@ Bodies are encrypted, but credentials and routing metadata have their own recipi
 
 | Route | Credential and metadata recipient |
 | --- | --- |
-| NEAR direct / Tinfoil direct | Credentials reach the freshly appraised TLS endpoint; its SPKI is checked on the actual socket before transmission. |
-| NEAR gateway / Tinfoil router | The authenticated gateway/router and their disclosed plaintext/key recipients remain trusted. See [NEAR](docs/providers/nearai.md) and [Tinfoil](docs/providers/tinfoil.md). |
+| NEAR Direct (library opt-in) / Tinfoil direct | Credentials reach the freshly appraised TLS endpoint; its SPKI is checked on the actual socket before transmission. |
+| NEAR Gateway (default) / Tinfoil router | NEAR sends the API key over WebPKI for evidence and metadata before socket approval. The gateway/router and their disclosed plaintext/key recipients remain trusted. See [NEAR](docs/providers/nearai.md) and [Tinfoil](docs/providers/tinfoil.md). |
 | Tinfoil billing gateway | Unattested WebPKI gateway sees API key, model, headers and worker host; body stays sealed to the appraised worker. Direct is preferred. [Replay and completeness limits](docs/providers/tinfoil.md#billing-gateway). |
 | Chutes API | WebPKI API sees API key, chute/instance IDs, invocation token, fixed routing headers and traffic metadata. Complete chat content stays encrypted to the freshly verified instance key. [Exact fields](docs/providers/chutes.md#content-and-metadata). |
 | Privatemode gateway | WebPKI gateway sees bearer key, path/model, client/version, request/secret IDs, salted shard keys, token estimates, OAE public headers, **runtime-added User-Agent/accept-* headers**, ciphertext sizes, IP and timing. [Exact recipients](docs/providers/privatemode.md#plaintext-and-metadata). |

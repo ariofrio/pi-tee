@@ -8,14 +8,14 @@ The [Pi harness](../../scripts/live-pi.ts) loads the native extension, checks st
 PI_TEE_POLICY=public-builds,egress=metadata node --env-file=/path/to/private/tinfoil.env \
   --import tsx scripts/live-pi.ts tinfoil deepseek-v4-1-flash --public-builds
 PI_TEE_POLICY=trust-provider-and-host,host=current node --env-file=/path/to/private/nearai.env \
-  --import tsx scripts/live-pi.ts nearai z-ai/glm-5.3-flash --direct
+  --import tsx scripts/live-pi.ts nearai z-ai/glm-5.3-flash --gateway
 PI_TEE_POLICY=trust-provider-and-host,host=current node --env-file=/path/to/private/chutes.env \
   --import tsx scripts/live-pi.ts chutes Qwen/Qwen3.8-27B-TEE
 PI_TEE_POLICY=trust-provider-and-host,code=fixed-private node --env-file=/path/to/private/privatemode.env \
   --import tsx scripts/live-pi.ts privatemode gpt-oss-120b
 ```
 
-Bun reads TypeScript directly: replace `node --env-file=... --import tsx` with `bun --env-file=...`. Set `PI_TEE_LIVE_PI_BINARY` to an absolute Pi binary to qualify a compiled runtime. Tinfoil `--public-builds --gateway` explicitly exercises the production billing relay even when direct qualifies. NEAR `--direct` asserts discovered direct selection and observed policy levels. `--public-builds-candidate` is an isolated adapter test, not production-route qualification.
+Bun reads TypeScript directly: replace `node --env-file=... --import tsx` with `bun --env-file=...`. Set `PI_TEE_LIVE_PI_BINARY` to an absolute Pi binary to qualify a compiled runtime. Tinfoil `--public-builds --gateway` explicitly exercises the production billing relay even when direct qualifies. NEAR `--gateway` exercises the default provider and asserts Gateway selection and observed levels for each assistant message. `--direct` pins the [deprecated Direct route](../providers/nearai.md#routes-and-admission) instead. `--public-builds-candidate` is an isolated adapter test, not production-route qualification.
 
 Append `--cancel-stream` to abort after a live text delta without the full suite's consumption barrier; `--cancel-only` covers cancellation at response headers. Record local acknowledgement separately from remote generation-stop timing, which neither check establishes. The harness removes its temporary credential store and excludes keys/payloads from output.
 
