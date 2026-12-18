@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { isBuiltin } from "node:module";
 import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, stat, chmod, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -10,7 +11,8 @@ import { IntelPcs } from "../packages/core/src/intel-pcs.js";
 import { createNearCpuVerifier } from "../packages/nearai/src/cpu.js";
 import type { VerifiedReport } from "@phala/dcap-qvl";
 
-const diskTest = process.platform !== "win32" && typeof process.getuid === "function" ? test : test.skip;
+const diskTest = process.platform !== "win32" && typeof process.getuid === "function" &&
+  isBuiltin(process.versions.bun ? "bun:sqlite" : "node:sqlite") ? test : test.skip;
 const start = Math.floor(Date.now() / 1000) * 1000;
 const hour = 3600000;
 const api = "https://api.trustedservices.intel.com";
@@ -134,6 +136,29 @@ test("without POSIX ownership NEAR fetches and verifies every time without touch
     if (previous === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = previous;
     await f.remove();
   }
+});
+
+const noSqliteTest = !process.versions.bun && process.allowedNodeEnvironmentFlags.has("--no-experimental-sqlite") ? test : test.skip;
+noSqliteTest("Node without SQLite fetches fresh inputs without accessing the cache", async () => {
+  const f = await fixture();
+  try {
+    const check = spawnSync(process.execPath, ["--no-experimental-sqlite", "--input-type=module", "-e", `
+      import { IntelPcs } from "pi-tee-core";
+      import assert from "node:assert/strict";
+      let calls = 0;
+      for (let i = 0; i < 2; i++) {
+        const pcs = new IntelPcs({ directory: process.argv[1], signal: AbortSignal.timeout(5000) });
+        await pcs.get(process.argv[2], async () => {
+          calls++;
+          return new Response(process.argv[3], { headers: { "SGX-Enclave-Identity-Issuer-Chain": "fixture" } });
+        });
+        await pcs.commit();
+      }
+      assert.equal(calls, 2);
+    `, resolve(f.directory, "absent"), qe, await response(qe).text()], { timeout: 15000 });
+    assert.equal(check.status, 0, String(check.stderr));
+    assert.deepEqual(await readdir(f.directory), []);
+  } finally { await f.remove(); }
 });
 
 diskTest("verified PCS inputs persist across appraisals by FMSPC, CA and global resource, never by quote", async () => {
@@ -267,6 +292,56 @@ test("PCS limits request scope and downloaded size; an SDK retry uses the same s
     await pcs.get(qe, load);
     assert.equal(calls, 1);
     assert.deepEqual(await readdir(f.directory), []);
+  } finally { await f.remove(); }
+});
+
+const platform = (i: number) => tcb.slice(0, -12) + i.toString(16).padStart(12, "0");
+
+diskTest("a full body store evicts older bytes but never their floors", async () => {
+  const f = await fixture();
+  try {
+    const padded = async (i: number) => {
+      const data = response(platform(i));
+      const envelope = await data.json();
+      envelope.tcbInfo.padding = "x".repeat(700000);
+      return Response.json(envelope, { headers: data.headers });
+    };
+    let now = start;
+    const batch = new IntelPcs({ directory: f.directory, signal: AbortSignal.timeout(30000), now: () => now });
+    for (let i = 0; i < 8; i++, now++) await batch.get(platform(i), () => padded(i));
+    await batch.commit();
+    const fresh = f.cache(now);
+    await fresh.get(platform(8), () => padded(8));
+    await fresh.commit();
+    assert.ok((await stat(resolve(f.directory, "v1.json"))).size <= 8 * 1024 * 1024);
+    const warm = f.cache(now + 1);
+    for (let i = 1; i <= 8; i++) await warm.get(platform(i), async () => assert.fail("newer body evicted"));
+    await assert.rejects(warm.get(platform(0), async () => response(platform(0), 20)), { code: "TEE_CPU_POLICY_REJECTED" });
+    await warm.get(platform(0), async () => response(platform(0), 22));
+    await warm.commit();
+  } finally { await f.remove(); }
+});
+
+diskTest("receipt capacity leaves unknown selectors fresh-only and preserves all known floors", async () => {
+  const f = await fixture();
+  try {
+    const full = f.cache();
+    for (let i = 0; i < 128; i++) await full.get(platform(i), async () => response(platform(i)));
+    await full.commit();
+    let misses = 0;
+    for (let i = 1; i <= 2; i++) {
+      const mixed = f.cache(start + i * hour);
+      await mixed.get(platform(128), async () => { misses++; return response(platform(128)); });
+      await mixed.get(platform(0), async () => response(platform(0), 21 + i));
+      await mixed.commit();
+    }
+    await f.cache(start + 2 * hour + 1).get(platform(128), async () => { misses++; return response(platform(128)); });
+    assert.equal(misses, 3);
+    const later = f.cache(start + 3 * hour);
+    await assert.rejects(later.get(platform(0), async () => response(platform(0), 22)));
+    await assert.rejects(later.get(platform(127), async () => response(platform(127), 20)));
+    const receipts = JSON.parse(await readFile(resolve(f.directory, "floors.json"), "utf8"));
+    assert.equal(receipts.items.length, 128);
   } finally { await f.remove(); }
 });
 

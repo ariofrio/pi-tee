@@ -2,6 +2,7 @@ import { AsnParser } from "@peculiar/asn1-schema";
 import { CertificateList, CRLNumber } from "@peculiar/asn1-x509";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { isBuiltin } from "node:module";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -156,6 +157,20 @@ async function read(dir: string) {
   return { entries, floors };
 }
 
+// Receipts survive expiry and eviction. Keep only reusable bodies, newest first.
+function pack(entries: Map<string, Entry>, now: number) {
+  const bodies: string[] = [];
+  let remaining = MAX_FILE - 2; // array brackets
+  for (const entry of [...entries.values()].filter(e => current(e, now)).sort((a, b) => b.fetched - a.fetched)) {
+    const body = JSON.stringify(entry);
+    const size = Buffer.byteLength(body) + (bodies.length ? 1 : 0);
+    if (size > remaining) continue;
+    bodies.push(body);
+    remaining -= size;
+  }
+  return "[" + bodies.join(",") + "]";
+}
+
 async function replace(dir: string, name: string, bytes: string) {
   const tmp = join(dir, "pending.tmp");
   await rm(tmp, { force: true });
@@ -226,7 +241,10 @@ export class IntelPcs {
 
   constructor(options: { signal: AbortSignal; directory?: string; now?: () => number }) {
     this.signal = options.signal;
-    if (process.platform !== "win32" && typeof process.getuid === "function") this.dir = options.directory ?? directory();
+    if (process.platform !== "win32" && typeof process.getuid === "function" &&
+        isBuiltin(process.versions.bun ? "bun:sqlite" : "node:sqlite")) {
+      this.dir = options.directory ?? directory();
+    }
     this.now = options.now ?? Date.now;
   }
 
@@ -292,6 +310,9 @@ export class IntelPcs {
           requirePcs(current(entry, this.now()));
           const previous = floors.get(key);
           compare(entry, previous);
+          // A full table cannot learn a new selector. Never evict or bypass an
+          // existing floor, including one committed while this quote was verified.
+          if (!previous && floors.size >= MAX_ENTRIES) continue;
           if (!previous || !entries.has(key) || newer(entry, previous)) {
             const { edition, issued, fetched } = entry;
             floors.set(key, { edition, issued, fetched, digest: digest(entry) });
@@ -301,8 +322,8 @@ export class IntelPcs {
         }
         if (changed) {
           const items = [...floors], state = JSON.stringify({ items, checksum: digest(items) });
-          const bytes = JSON.stringify([...entries.values()]);
-          requirePcs(floors.size <= MAX_ENTRIES && Buffer.byteLength(state) <= MAX_FLOORS && Buffer.byteLength(bytes) <= MAX_FILE);
+          const bytes = pack(entries, this.now());
+          requirePcs(floors.size <= MAX_ENTRIES && Buffer.byteLength(state) <= MAX_FLOORS);
           await replace(this.dir, "floors.json", state);
           await replace(this.dir, "mirror.json", state);
           await replace(this.dir, "v1.json", bytes);
