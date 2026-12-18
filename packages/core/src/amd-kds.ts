@@ -37,3 +37,25 @@ function inspect(entry: Download) {
 export function amdKds(options: StoreOptions) {
   return new CollateralStore({ name: "amd-kds", selector, inspect }, options);
 }
+
+export async function appraiseWithKds<T>(options: StoreOptions & {
+  vcekUrl: string;
+  load: (url: string) => Promise<Download>;
+  authenticateCrl: (crl: Uint8Array) => Promise<void>;
+  verifyReport: (vcek: Uint8Array, crl: Uint8Array) => Promise<T>;
+}): Promise<T> {
+  const store = amdKds(options);
+  const get = async (url: string) => Buffer.from((await store.get(url, () => options.load(url))).body, "base64");
+
+  // An authenticated revocation must advance the floor even if VCEK lookup
+  // or report verification fails. Stage no chip-specific bytes until then.
+  const crl = await get(TURIN_CRL_URL);
+  await options.authenticateCrl(crl);
+  await store.commit();
+
+  const result = await options.verifyReport(await get(options.vcekUrl), crl);
+  // Recheck the same CRL against any intervening floor before accepting the
+  // report and saving its now-authenticated chip/TCB-specific certificate.
+  await store.commit();
+  return result;
+}

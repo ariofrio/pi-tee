@@ -157,7 +157,7 @@ async function lock(dir: string, signal: AbortSignal) {
   } catch (error) { db.close(); throw error; }
 }
 
-/** One appraisal. A failed verifier discards its downloads without advancing any floor. */
+/** One appraisal. Commit only inputs already authenticated; further inputs can be staged afterwards. */
 export class CollateralStore {
   private readonly dir?: string;
   private readonly now: () => number;

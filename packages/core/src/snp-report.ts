@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
-import { AMD_KDS_ORIGIN, amdKds, collateralLimit, TURIN_CRL_URL } from "./amd-kds.js";
+import { AMD_KDS_ORIGIN, appraiseWithKds, collateralLimit, TURIN_CRL_URL } from "./amd-kds.js";
 import type { Download } from "./collateral-store.js";
 import { snpMeetsFloors } from "./cpu-floors.js";
 import { TeeError } from "./policy.js";
@@ -61,6 +61,12 @@ function checked(value: any, hostData: string): AuthenticatedSnpReport {
       !isByte(value.build) || !Array.isArray(value.api) || value.api.length !== 2 || !value.api.every(isByte) ||
       ![value.current, value.launch, value.reported, value.committed].every(tcb => Array.isArray(tcb) && tcb.length === 5 && tcb.every(isByte))) reject();
   return value;
+}
+
+async function authenticateCrl(crl: Uint8Array, signal: AbortSignal) {
+  const result = await runWasiCommand(await compiled(), { args: ["snp-report-verifier", "--crl"], env: { TZ: "UTC" },
+    stdin: crl, maxStdout: 64, signal, timeoutMs: 60000 });
+  if (result.code !== 0 || Buffer.from(result.stdout).toString() !== "crl-authenticated\n") reject();
 }
 
 /** Runs the pinned, offline SEV-SNP report verifier: AMD signature, VCEK, CRL, hard minimum and HOST_DATA. */
@@ -157,27 +163,27 @@ export async function appraiseSnpReport(report: Uint8Array, hostData: string, op
   const signal = AbortSignal.any([options.signal, done.signal, AbortSignal.timeout(60000)]);
   const fetch = options.fetch ?? globalThis.fetch;
   const vcekUrl = turinVcekUrl(report);
-  // Injected network/verifier seams must never populate or read the real store.
-  const store = !options.fetch && !options.verify ? amdKds({ signal }) : undefined;
   const inputs = options.comparison && comparisonInputs(options.comparison, fetch);
   const releases: (() => void)[] = [];
-  const get = async (url: string) => {
-    const load = async () => {
-      const staged = inputs?.get(url);
-      if (staged && staged.fetched <= Date.now() && Date.now() - staged.fetched < 30000) return staged;
-      const fresh = await shared(url, fetch, signal, releases);
-      if (inputs && inputs.size < 128) inputs.set(url, fresh);
-      return fresh;
-    };
-    const entry = await (store ? store.get(url, load) : load());
-    return Buffer.from(entry.body, "base64");
+  const load = async (url: string) => {
+    const staged = inputs?.get(url);
+    if (staged && staged.fetched <= Date.now() && Date.now() - staged.fetched < 30000) return staged;
+    const fresh = await shared(url, fetch, signal, releases);
+    if (inputs && inputs.size < 128) inputs.set(url, fresh);
+    return fresh;
+  };
+  const verifyReport = async (vcek: Uint8Array, crl: Uint8Array) => {
+    signal.throwIfAborted();
+    const result = checked(await (options.verify ?? runSnpReportVerifier)({ report, vcek, crl, hostData }, signal), hostData);
+    signal.throwIfAborted();
+    return result;
   };
   try {
-    const [vcek, crl] = await Promise.all([get(vcekUrl), get(TURIN_CRL_URL)]);
-    signal.throwIfAborted();
-    const authenticated = checked(await (options.verify ?? runSnpReportVerifier)({ report, vcek, crl, hostData }, signal), hostData);
-    signal.throwIfAborted();
-    await store?.commit();
+    // Injected network/verifier seams must never populate or read the real store.
+    const authenticated = options.fetch || options.verify
+      ? await Promise.all([load(vcekUrl), load(TURIN_CRL_URL)]).then(([vcek, crl]) =>
+        verifyReport(Buffer.from(vcek.body, "base64"), Buffer.from(crl.body, "base64")))
+      : await appraiseWithKds({ signal, vcekUrl, load, authenticateCrl: crl => authenticateCrl(crl, signal), verifyReport });
     return { authenticated, ...rateAuthenticatedSnpHost(authenticated) };
   } finally {
     done.abort();

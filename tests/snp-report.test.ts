@@ -169,7 +169,7 @@ test("a shared VCEK download outlives a cancelled caller, and each caller is can
 test("AMD collateral persists only on commit, separates chip and TCB, and refreshes without CRL rollback", {
   skip: typeof process.getuid !== "function" || !isBuiltin(process.versions.bun ? "bun:sqlite" : "node:sqlite"),
 }, async () => {
-  const { amdKds } = await import("../packages/core/src/amd-kds.js");
+  const { amdKds, appraiseWithKds } = await import("../packages/core/src/amd-kds.js");
   await mkdir(".scratch/work", { recursive: true });
   const directory = await mkdtemp(".scratch/work/kds-");
   const start = Math.floor(Date.now() / 1000) * 1000;
@@ -183,8 +183,8 @@ test("AMD collateral persists only on commit, separates chip and TCB, and refres
   const list = new CertificateList();
   list.signatureAlgorithm.algorithm = list.tbsCertList.signature.algorithm = "1.2.3";
   list.tbsCertList.thisUpdate = new Time(new Date(start));
-  list.tbsCertList.nextUpdate = new Time(new Date(start + 90000));
   const load = (key: string, edition = 10, fetched = start) => async () => {
+    list.tbsCertList.nextUpdate = new Time(new Date(start + (edition === 11 ? 90000 : 3600000)));
     list.tbsCertList.crlExtensions = [new Extension({ extnID: "2.5.29.20", extnValue: new OctetString(AsnSerializer.serialize(new CRLNumber(edition))) })];
     return { url: key, fetched, headers: {}, body: Buffer.from(AsnSerializer.serialize(key === TURIN_CRL_URL ? list : cert)).toString("base64") };
   };
@@ -206,10 +206,26 @@ test("AMD collateral persists only on commit, separates chip and TCB, and refres
     }
     const later = start + 60000;
     await assert.rejects(cache(later).get(TURIN_CRL_URL, load(TURIN_CRL_URL, 9, later)), /TEE_CPU_POLICY_REJECTED/);
-    const refreshed = cache(later);
-    await refreshed.get(TURIN_CRL_URL, load(TURIN_CRL_URL, 11, later));
-    await refreshed.commit();
-    await assert.rejects(cache(start + 90000).get(TURIN_CRL_URL, miss), /cache miss/);
+    // Like the Go signed-revocation fixture: authenticate 11, then reject
+    // the report. Only the CRL may persist, never this unbound VCEK.
+    const other = url.replace("c0ffee", "c0ffef");
+    const attempt = (valid: boolean) => appraiseWithKds({
+      directory, now: () => later, signal: AbortSignal.timeout(5000), vcekUrl: other,
+      load: key => load(key, valid ? 11 : 12, later)(),
+      authenticateCrl: async crl => {
+        if (!valid) throw Error("bad CRL signature");
+        assert.equal(Buffer.from(crl).toString("base64"), (await load(TURIN_CRL_URL, 11, later)()).body);
+      },
+      verifyReport: async () => { throw Error("ASK was revoked"); },
+    });
+    await assert.rejects(attempt(false), /bad CRL signature/);
+    await assert.rejects(attempt(true), /ASK was revoked/);
+    assert.equal((await cache(later).get(TURIN_CRL_URL, miss)).edition, 11);
+    await assert.rejects(cache(later).get(other, miss), /cache miss/);
+    const expired = start + 90000;
+    await assert.rejects(cache(expired).get(TURIN_CRL_URL, miss), /cache miss/);
+    // Number 10 is still within its signed window after 11 expires.
+    await assert.rejects(cache(expired).get(TURIN_CRL_URL, load(TURIN_CRL_URL, 10, expired)), /TEE_CPU_POLICY_REJECTED/);
   } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
