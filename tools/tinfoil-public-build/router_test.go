@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,7 +59,9 @@ func TestRouterEvidence(t *testing.T) {
 	if err = json.Unmarshal(out.Bytes(), &result); err != nil {
 		t.Fatal(err)
 	}
-	if result["repo"] != routerRepo || result["platform"] != "sev-snp" || result["cpuVerified"] != true || result["inferenceQualified"] != false {
+	policyName, _ := result["machinePolicy"].(string)
+	if result["repo"] != routerRepo || result["platform"] != "sev-snp" || result["cpuVerified"] != true || result["inferenceQualified"] != false ||
+		!(strings.HasSuffix(policyName, "-prod") || strings.HasSuffix(policyName, "-dev")) {
 		t.Fatalf("unexpected router result: %s", out.String())
 	}
 	out.Reset()

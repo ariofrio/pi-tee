@@ -68,6 +68,7 @@ type result struct {
 	PlatformTag         string    `json:"platformTag"`
 	PlatformCommit      string    `json:"platformCommit"`
 	PlatformDigest      string    `json:"platformDigest"`
+	MachinePolicy       string    `json:"machinePolicy"`
 	CodeFreshness       time.Time `json:"codeFreshness"`
 	PlatformFreshness   time.Time `json:"platformFreshness"`
 	CodeStatementDigest string    `json:"codeStatementDigest"`
@@ -193,7 +194,7 @@ func verifyWithPlatform(raw, nonce []byte, now time.Time, classic *platformCompa
 	case policy.PlatformSEVSNP:
 		var cpu [3]byte
 		if cpu, err = snpCPU(doc.CPUEvidence.ReportBase64); err == nil {
-			floored, err = floorSNPArtifact(platform.Artifact, authenticated.Identity, cpu)
+			floored, err = floorSNPArtifact(platform.Artifact, authenticated.Identity, cpu, router)
 		}
 	default:
 		err = errors.New("TEE_CPU_PLATFORM_REJECTED")
@@ -211,7 +212,7 @@ func verifyWithPlatform(raw, nonce []byte, now time.Time, classic *platformCompa
 		if cpuErr != nil {
 			return nil, errors.New("TEE_CPU_POLICY_REJECTED")
 		}
-		base, baseErr := baseSNPArtifact(platform.Artifact, authenticated.Identity, cpu)
+		base, baseErr := baseSNPArtifact(platform.Artifact, authenticated.Identity, cpu, router)
 		if baseErr != nil {
 			return nil, errors.New("TEE_CPU_POLICY_REJECTED")
 		}
@@ -223,7 +224,7 @@ func verifyWithPlatform(raw, nonce []byte, now time.Time, classic *platformCompa
 	}
 	return &result{HostLevel: hostLevel, CPUVerified: true, PublicBuildVerified: true, Repo: codeRepo, Platform: authenticated.Platform, Workflow: codeWorkflow,
 		Tag: code.Tag, Commit: code.Commit, Digest: code.Digest,
-		PlatformTag: platform.Tag, PlatformCommit: platform.Commit, PlatformDigest: platform.Digest,
+		PlatformTag: platform.Tag, PlatformCommit: platform.Commit, PlatformDigest: platform.Digest, MachinePolicy: platform.Artifact.Machines[authenticated.Identity],
 		CodeStatementDigest: statementDigest, SNPMeasurement: predicate.SNP, RTMR1: predicate.TDX.RTMR1, RTMR2: predicate.TDX.RTMR2, Shape: predicate.Shape,
 		CodeFreshness: codeTime, PlatformFreshness: platformTime}, nil
 }

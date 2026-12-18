@@ -166,9 +166,60 @@ func versionParts(version string) ([2]int, bool) {
 	return [2]int{a, b}, ok && errA == nil && errB == nil
 }
 
-// Platform publishers also sign development policies; only production ones
-// may serve inference.
+// Workers and TDX require a production machine policy.
 func productionPolicy(name string) bool { return strings.HasSuffix(name, "-prod") }
+
+// Only the authenticated router release may use a development machine.
+// Compare the publisher policies in the same parsed artifact, before local
+// floors could hide a weaker constraint. Never substitute prod for dev:
+// the quote must match the selected policy, including its exact SMT bit.
+func routerDevelopmentPolicy(artifact *policy.Artifact, name string) bool {
+	family, ok := strings.CutSuffix(name, "-dev")
+	if !ok || family == "" {
+		return false
+	}
+	dev, prod := artifact.Policies[name].SEVSNP, artifact.Policies[family+"-prod"].SEVSNP
+	if dev == nil || prod == nil {
+		return false
+	}
+
+	// policy.Parse validates required pointers and major.minor versions.
+	// Normalize only explicitly ordered fields on a value copy. Everything
+	// else (including guest policy, IDs and any new fields) must match.
+	d := *dev
+	if d.PlatformInfo.SMTEnabled && !prod.PlatformInfo.SMTEnabled ||
+		*d.MinimumBuild < *prod.MinimumBuild || *d.MinimumGuestSVN < *prod.MinimumGuestSVN ||
+		!versionAtLeast(d.MinimumAPIVersion, prod.MinimumAPIVersion) ||
+		!versionAtLeast(d.MinimumABIVersion, prod.MinimumABIVersion) ||
+		*d.MinimumLaunchMitigationVector&*prod.MinimumLaunchMitigationVector != *prod.MinimumLaunchMitigationVector ||
+		*d.MinimumCurrentMitigationVector&*prod.MinimumCurrentMitigationVector != *prod.MinimumCurrentMitigationVector {
+		return false
+	}
+	d.PlatformInfo.SMTEnabled = prod.PlatformInfo.SMTEnabled
+	d.MinimumBuild, d.MinimumGuestSVN = prod.MinimumBuild, prod.MinimumGuestSVN
+	d.MinimumAPIVersion, d.MinimumABIVersion = prod.MinimumAPIVersion, prod.MinimumABIVersion
+	d.MinimumLaunchMitigationVector = prod.MinimumLaunchMitigationVector
+	d.MinimumCurrentMitigationVector = prod.MinimumCurrentMitigationVector
+	return normalizeTCB(&d.MinimumTCB, prod.MinimumTCB) &&
+		normalizeTCB(&d.MinimumLaunchTCB, prod.MinimumLaunchTCB) && reflect.DeepEqual(&d, prod)
+}
+
+func versionAtLeast(value, minimum string) bool {
+	v, ok := versionParts(value)
+	m, valid := versionParts(minimum)
+	return ok && valid && (v[0] > m[0] || v[0] == m[0] && v[1] >= m[1])
+}
+
+// FMC must be present on both or neither. Compare each SPL independently.
+func normalizeTCB(dev *policy.TCB, prod policy.TCB) bool {
+	if (dev.FmcSpl == nil) != (prod.FmcSpl == nil) || dev.FmcSpl != nil && *dev.FmcSpl < *prod.FmcSpl ||
+		*dev.BlSpl < *prod.BlSpl || *dev.TeeSpl < *prod.TeeSpl || *dev.SnpSpl < *prod.SnpSpl || *dev.UcodeSpl < *prod.UcodeSpl {
+		return false
+	}
+	dev.FmcSpl, dev.BlSpl, dev.TeeSpl = prod.FmcSpl, prod.BlSpl, prod.TeeSpl
+	dev.SnpSpl, dev.UcodeSpl = prod.SnpSpl, prod.UcodeSpl
+	return true
+}
 
 // snpCPU reads CPUID family/model/stepping (report version 3+, offsets
 // 0x188-0x18A) from the report bytes quote.Authenticate verified.
@@ -182,17 +233,17 @@ func snpCPU(reportBase64 string) ([3]byte, error) {
 
 // SEV-SNP: the publisher's floors, raised to the local per-CPU floors, and
 // AMD's document-carried CRL govern firmware. Independently require a
-// production policy for a non-debug, non-migratable guest at VMPL0 on
-// released firmware.
-func floorSNPArtifact(artifact *policy.Artifact, identity string, cpu [3]byte) (*policy.Artifact, error) {
-	return snpArtifactPolicy(artifact, identity, cpu, true)
+// production policy (or, in router mode, a development policy no weaker than
+// it) for a non-debug, non-migratable guest at VMPL0 on released firmware.
+func floorSNPArtifact(artifact *policy.Artifact, identity string, cpu [3]byte, router bool) (*policy.Artifact, error) {
+	return snpArtifactPolicy(artifact, identity, cpu, true, router)
 }
 
-func baseSNPArtifact(artifact *policy.Artifact, identity string, cpu [3]byte) (*policy.Artifact, error) {
-	return snpArtifactPolicy(artifact, identity, cpu, false)
+func baseSNPArtifact(artifact *policy.Artifact, identity string, cpu [3]byte, router bool) (*policy.Artifact, error) {
+	return snpArtifactPolicy(artifact, identity, cpu, false, router)
 }
 
-func snpArtifactPolicy(artifact *policy.Artifact, identity string, cpu [3]byte, floors bool) (*policy.Artifact, error) {
+func snpArtifactPolicy(artifact *policy.Artifact, identity string, cpu [3]byte, floors, router bool) (*policy.Artifact, error) {
 	reject := errors.New("TEE_CPU_POLICY_REJECTED")
 	floor, known := snpFloors[cpu]
 	if !known {
@@ -211,7 +262,7 @@ func snpArtifactPolicy(artifact *policy.Artifact, identity string, cpu [3]byte, 
 		return nil, err
 	}
 	snp := selected.SEVSNP
-	if !productionPolicy(name) || snp == nil || snp.GuestPolicy.Debug || snp.GuestPolicy.MigrateMA || snp.PermitProvisionalFirmware || snp.VMPL == nil || *snp.VMPL != 0 ||
+	if !(productionPolicy(name) || (router && routerDevelopmentPolicy(copy, name))) || snp == nil || snp.GuestPolicy.Debug || snp.GuestPolicy.MigrateMA || snp.PermitProvisionalFirmware || snp.VMPL == nil || *snp.VMPL != 0 ||
 		snp.MinimumBuild == nil || (snp.MinimumTCB.FmcSpl != nil) != floor.turin || (snp.MinimumLaunchTCB.FmcSpl != nil) != floor.turin {
 		return nil, reject
 	}

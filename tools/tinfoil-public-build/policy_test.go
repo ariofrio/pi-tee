@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -139,7 +140,7 @@ func TestSNPLocalFloorsFollowAMDBulletinsPerCPU(t *testing.T) {
 		{"Turin C1", [3]byte{0x1a, 0x02, 0x01}, true, 0x08, 0x76, "1.58", 10},
 	} {
 		weak, identity := snpArtifact(t, "amd-test-prod", item.turin, true)
-		floored, err := floorSNPArtifact(weak, identity, item.cpu)
+		floored, err := floorSNPArtifact(weak, identity, item.cpu, false)
 		if err != nil {
 			t.Fatalf("%s: %v", item.name, err)
 		}
@@ -158,7 +159,7 @@ func TestSNPLocalFloorsFollowAMDBulletinsPerCPU(t *testing.T) {
 		*selected.SEVSNP.MinimumTCB.UcodeSpl, *selected.SEVSNP.MinimumLaunchTCB.UcodeSpl = 250, 250
 		selected.SEVSNP.MinimumAPIVersion = "9.12"
 		strong.Policies[name] = *selected
-		floored, err = floorSNPArtifact(strong, identity, item.cpu)
+		floored, err = floorSNPArtifact(strong, identity, item.cpu, false)
 		if _, ucode, api := snpFloorsOf(t, floored, identity); err != nil || ucode != 250 || api != "9.12" {
 			t.Fatalf("%s: stronger floors not preserved: %v", item.name, err)
 		}
@@ -181,7 +182,7 @@ func TestSNPFloorsRejectUnknownCPUsMismatchedShapesAndNonProductionPolicies(t *t
 		{"development policy", "amd-genoa-dev", false, genoa},
 	} {
 		artifact, identity := snpArtifact(t, item.policy, item.turin, false)
-		if _, err := floorSNPArtifact(artifact, identity, item.cpu); err == nil {
+		if _, err := floorSNPArtifact(artifact, identity, item.cpu, false); err == nil {
 			t.Fatalf("%s: accepted", item.name)
 		}
 	}
@@ -190,14 +191,14 @@ func TestSNPFloorsRejectUnknownCPUsMismatchedShapesAndNonProductionPolicies(t *t
 func TestOutdatedSNPAdmissionKeepsAuthenticatedPublisherFloorsAndProductionRules(t *testing.T) {
 	artifact, identity := snpArtifact(t, "snp-test-prod", false, false)
 	cpu := [3]byte{0x19, 0x11, 0x01}
-	outdated, err := baseSNPArtifact(artifact, identity, cpu)
+	outdated, err := baseSNPArtifact(artifact, identity, cpu, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if snp, ucode, _ := snpFloorsOf(t, outdated, identity); snp != 14 || ucode != 72 {
 		t.Fatalf("publisher minima changed: %d/%d", snp, ucode)
 	}
-	if _, err := baseSNPArtifact(artifact, identity, [3]byte{}); err == nil {
+	if _, err := baseSNPArtifact(artifact, identity, [3]byte{}, false); err == nil {
 		t.Fatal("unknown CPU accepted")
 	}
 	for _, name := range []string{"snp-test-dev", "snp-test-prod"} {
@@ -207,8 +208,103 @@ func TestOutdatedSNPAdmissionKeepsAuthenticatedPublisherFloorsAndProductionRules
 			selected.SEVSNP.GuestPolicy.Debug = true
 			bad.Policies[key] = *selected
 		}
-		if _, err := baseSNPArtifact(bad, id, cpu); err == nil {
+		if _, err := baseSNPArtifact(bad, id, cpu, false); err == nil {
 			t.Fatal("non-production or debug policy accepted")
+		}
+	}
+}
+
+// Both policies are parsed and compared before local floors can mask a
+// weaker publisher minimum. The selected policy, not its sibling, must
+// still govern quote validation, even on the H2 path.
+func TestRouterDevelopmentPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		family string
+		turin  bool
+		cpu    [3]byte
+	}{
+		{"amd-genoa", false, [3]byte{0x19, 0x11, 0x01}},
+		{"amd-turin", true, [3]byte{0x1a, 0x02, 0x01}},
+	} {
+		devName, prodName := tc.family+"-dev", tc.family+"-prod"
+		for _, test := range []struct {
+			name   string
+			accept bool
+			change func(dev, prod *policy.SEVSNPPolicy)
+		}{
+			{"equal", true, func(d, p *policy.SEVSNPPolicy) { d.PlatformInfo.SMTEnabled = true }},
+			{"SMT disabled", true, func(d, p *policy.SEVSNPPolicy) {}},
+			{"higher minima", true, func(d, p *policy.SEVSNPPolicy) {
+				*d.MinimumBuild, d.MinimumAPIVersion, d.MinimumABIVersion, *d.MinimumGuestSVN = 30, "1.59", "1.51", 2
+				*d.MinimumTCB.SnpSpl, *d.MinimumLaunchTCB.UcodeSpl = 0x20, 0x80
+				*d.MinimumLaunchMitigationVector, *d.MinimumCurrentMitigationVector = 3, 5
+			}},
+			{"SMT re-enabled", false, func(d, p *policy.SEVSNPPolicy) { d.PlatformInfo.SMTEnabled, p.PlatformInfo.SMTEnabled = true, false }},
+			{"weaker build", false, func(d, p *policy.SEVSNPPolicy) { *p.MinimumBuild++ }},
+			{"weaker API", false, func(d, p *policy.SEVSNPPolicy) { d.MinimumAPIVersion = "1.9" }},
+			{"weaker ABI", false, func(d, p *policy.SEVSNPPolicy) { p.MinimumABIVersion = "1.51" }},
+			{"weaker guest SVN", false, func(d, p *policy.SEVSNPPolicy) { *p.MinimumGuestSVN++ }},
+			{"weaker reported TCB", false, func(d, p *policy.SEVSNPPolicy) { *d.MinimumTCB.SnpSpl--; *d.MinimumTCB.BlSpl++ }},
+			{"weaker launch TCB", false, func(d, p *policy.SEVSNPPolicy) { *d.MinimumLaunchTCB.UcodeSpl-- }},
+			{"different FMC", false, func(d, p *policy.SEVSNPPolicy) { p.MinimumLaunchTCB.FmcSpl = u8(2) }},
+			{"missing mitigation bit", false, func(d, p *policy.SEVSNPPolicy) { *d.MinimumLaunchMitigationVector = 2 }},
+			{"missing current mitigation", false, func(d, p *policy.SEVSNPPolicy) { *d.MinimumCurrentMitigationVector = 0 }},
+			{"TSME disabled", false, func(d, p *policy.SEVSNPPolicy) { d.PlatformInfo.TSMEEnabled = false }},
+			{"ECC disabled", false, func(d, p *policy.SEVSNPPolicy) { d.PlatformInfo.ECCEnabled = false }},
+			{"alias check missing", false, func(d, p *policy.SEVSNPPolicy) { d.PlatformInfo.AliasCheckComplete = false }},
+			{"guest SMT differs", false, func(d, p *policy.SEVSNPPolicy) { d.GuestPolicy.SMT = false }},
+			{"different host data", false, func(d, p *policy.SEVSNPPolicy) { d.HostData = strings.Repeat("1", 64) }},
+			{"different image", false, func(d, p *policy.SEVSNPPolicy) { d.ImageID = strings.Repeat("1", 32) }},
+			{"different family ID", false, func(d, p *policy.SEVSNPPolicy) { d.FamilyID = strings.Repeat("1", 32) }},
+			{"both debug", false, func(d, p *policy.SEVSNPPolicy) { d.GuestPolicy.Debug, p.GuestPolicy.Debug = true, true }},
+			{"both provisional", false, func(d, p *policy.SEVSNPPolicy) { d.PermitProvisionalFirmware, p.PermitProvisionalFirmware = true, true }},
+		} {
+			t.Run(tc.family+"/"+test.name, func(t *testing.T) {
+				a, id := snpArtifact(t, devName, tc.turin, false)
+				b, _ := snpArtifact(t, prodName, tc.turin, false)
+				a.Policies[prodName] = b.Policies[prodName]
+				dev, prod := a.Policies[devName].SEVSNP, a.Policies[prodName].SEVSNP
+				dev.PlatformInfo.SMTEnabled = false
+				for _, s := range []*policy.SEVSNPPolicy{dev, prod} {
+					*s.MinimumLaunchMitigationVector, *s.MinimumCurrentMitigationVector = 1, 1
+				}
+				test.change(dev, prod)
+				before, _ := json.Marshal(a)
+				for _, apply := range []func(*policy.Artifact, string, [3]byte, bool) (*policy.Artifact, error){floorSNPArtifact, baseSNPArtifact} {
+					if _, err := apply(a, id, tc.cpu, false); err == nil {
+						t.Fatal("worker admitted dev")
+					}
+					got, err := apply(a, id, tc.cpu, true)
+					if (err == nil) != test.accept {
+						t.Fatalf("want router acceptance %v; err=%v", test.accept, err)
+					}
+					if err == nil && (got.Machines[id] != devName || got.Policies[devName].SEVSNP.PlatformInfo != dev.PlatformInfo) {
+						t.Fatal("substituted production policy")
+					}
+				}
+				if test.accept {
+					floored, _ := floorSNPArtifact(a, id, tc.cpu, true)
+					base, _ := baseSNPArtifact(a, id, tc.cpu, true)
+					if *floored.Policies[devName].SEVSNP.MinimumTCB.SnpSpl != max(*dev.MinimumTCB.SnpSpl, *snpFloors[tc.cpu].tcb.SnpSpl) || !reflect.DeepEqual(base.Policies[devName].SEVSNP, dev) {
+						t.Fatal("incorrect local or publisher floors")
+					}
+				}
+				if after, _ := json.Marshal(a); !bytes.Equal(before, after) {
+					t.Fatal("changed publisher input")
+				}
+			})
+		}
+	}
+}
+
+func TestRouterRequiresSameFamilyProductionPolicy(t *testing.T) {
+	for _, pair := range [][2]string{{"amd-genoa-dev", "amd-turin-prod"}, {"amd-genoa-test", "amd-genoa-prod"}, {"-dev", "-prod"}, {"amd-genoa-dev", ""}} {
+		a, id := snpArtifact(t, pair[0], false, false)
+		if pair[1] != "" {
+			a.Policies[pair[1]] = a.Policies[pair[0]]
+		}
+		if _, err := floorSNPArtifact(a, id, [3]byte{0x19, 0x11, 0x01}, true); err == nil {
+			t.Errorf("accepted %q with %q", pair[0], pair[1])
 		}
 	}
 }
