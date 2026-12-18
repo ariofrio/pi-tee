@@ -8,12 +8,14 @@ import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { normalizeContext, Type } from "@earendil-works/pi-ai/compat";
 import type { Collateral, VerifiedReport } from "@phala/dcap-qvl";
 import { createChutesProvider } from "../packages/chutes/src/index.js";
+import { retryAfterMs } from "../packages/chutes/src/transport.js";
 import { formatProviderReport } from "../packages/core/src/status.js";
 import { acceptRequest, serverStream } from "./chutes-crypto-fixture.js";
 
 const modelId = "test/Chat-TEE";
 const chute = "08901219-159f-55a7-87cf-9d0d02744668";
 const instance = "d91710da-1c0e-450a-aaee-8b925783d233";
+const otherInstance = "5c0d3a8e-7f61-4b2a-9e45-0c6f1d2b8a93";
 const raw = { id: modelId, chute_id: chute, confidential_compute: true, context_length: 8192, max_output_length: 1024, supported_features: ["tools", "reasoning"] };
 const context = normalizeContext({ messages: [{ role: "user", content: "private-prompt-π", timestamp: 1 }] });
 
@@ -28,14 +30,27 @@ async function fixture(fault?: string, model = raw) {
   const hops: Request[] = [];
   let opened: any;
   let cancelled = false;
+  let chuteEvidenceCalls = 0;
+  let instanceEvidenceCalls = 0;
   const fetch: typeof globalThis.fetch = async (input, init) => {
     const request = new Request(input, init);
     hops.push(request.clone());
     const url = new URL(request.url);
     if (url.pathname === "/v1/models") return Response.json({ data: [model] });
     if (url.pathname === `/e2e/instances/${chute}`) return Response.json({ nonce_expires_in: fault === "stale" ? 0 : 55,
-      instances: [{ instance_id: instance, e2e_pubkey: publicKey, nonces: ["single-use-invocation-token"] }] });
-    if (url.pathname === `/chutes/${chute}/evidence`) {
+      instances: [{ instance_id: instance, e2e_pubkey: publicKey, nonces: ["single-use-invocation-token"] },
+        ...fault === "rate-two-instances" ? [{ instance_id: otherInstance, e2e_pubkey: publicKey, nonces: ["other-invocation-token"] }] : []] });
+    // The single-instance route answers 429 when the account's evidence budget is spent.
+    if (url.pathname.endsWith("/evidence") && url.pathname.startsWith("/instances/") && fault?.startsWith("rate-")
+      && (instanceEvidenceCalls++ === 0 || fault !== "rate-1")) {
+      const retryAfter = { "rate-1": "1", "rate-twice": "1", "rate-long": "120", "rate-two-instances": "120", "rate-date": new Date(Date.now() + 120000).toUTCString(),
+        "rate-zeros": "0000120", "rate-negative": "-1", "rate-huge": "9".repeat(30), "rate-iso": new Date(Date.now() + 120000).toISOString() }[fault];
+      return new Response("Rate limit exceeded: private-prompt-π", { status: 429, headers: retryAfter ? { "retry-after": retryAfter } : {} });
+    }
+    // Chutes serves a chute's all-instance evidence to each caller at most once a minute.
+    if (url.pathname === `/chutes/${chute}/evidence` && chuteEvidenceCalls++ > 0) return new Response("Rate limit exceeded.", { status: 429, headers: { "retry-after": "52" } });
+    if (url.pathname === `/chutes/${chute}/evidence` || url.pathname === `/instances/${instance}/evidence`) {
+      const single = url.pathname.startsWith("/instances/");
       if (fault === "evidence-400") return new Response("Instances requires chutes_version >= 0.6.0; private-prompt-π", { status: 400 });
       const nonce = url.searchParams.get("nonce")!;
       const quote = Buffer.alloc(636);
@@ -52,8 +67,9 @@ async function fixture(fault?: string, model = raw) {
       const signedQuote = fault === "legacy-signed-quote" ? { tdx_quote: quoted } : fault === "signed-quote" ? { quote: other }
         : fault === "both-signed-quotes" ? { quote: quoted, tdx_quote: other } : fault === "no-signed-quote" ? {} : { quote: quoted };
       const body = Buffer.from(JSON.stringify({ nonce, evidence: { ...signedQuote, nvtrust_evidence: "[]" } }));
-      return Response.json({ evidence: [{ instance_id: fault === "outside" ? "unverified-recipient" : instance, tee_type: "tdx", quote: quoted,
-        certificate: cert.raw.toString("base64"), signature: sign("sha256", body, signingKey).toString("base64"), attested_body: body.toString("base64"), gpu_evidence: [] }] });
+      const entry = { instance_id: fault === "outside" ? "unverified-recipient" : single ? null : instance, tee_type: "tdx", quote: quoted,
+        certificate: cert.raw.toString("base64"), signature: sign("sha256", body, signingKey).toString("base64"), attested_body: body.toString("base64"), gpu_evidence: [] };
+      return Response.json(single ? entry : { evidence: [entry] });
     }
     assert.equal(url.href, "https://api.chutes.ai/e2e/invoke");
     assert.equal(request.headers.get("authorization"), "Bearer synthetic-key");
@@ -101,12 +117,79 @@ test("native Chutes dispatch seals prompt, tools and reasoning before the unatte
       assert.equal(hop.body, null);
       assert.ok(!hop.url.includes("private-"));
       assert.ok([...hop.headers].every(([, value]) => !value.includes("private-")));
-      assert.equal(hop.headers.has("authorization"), new URL(hop.url).pathname.startsWith("/e2e/instances/"));
+      assert.equal(hop.headers.has("authorization"), new URL(hop.url).pathname !== "/v1/models");
     }
     const levels = integration.getReport().routeDecisions![0]!.security!;
     assert.deepEqual([levels.code, levels.host, levels.gpu, levels.egress], [3, 1, 3, 3]);
     assert.ok(integration.getReport().assumptions.some(s => s.includes("X-E2E-Nonce")));
   } finally { await f.remove(); }
+});
+
+test("consecutive Chutes requests each authenticate fresh single-instance evidence despite the chute-wide evidence limit", async () => {
+  const f = await fixture();
+  try {
+    const integration = createChutesProvider({ policy: "trust-provider-and-host,host=current", catalogFetch: f.fetch, seams: { fetch: f.fetch, invoke: f.fetch, cpu: f.cpu } });
+    await integration.initializeCatalog();
+    const model = integration.provider.getModels()[0]!;
+    for (let call = 0; call < 3; call++) {
+      const result = await integration.provider.streamSimple(model, context, { apiKey: "synthetic-key" }).result();
+      assert.equal(result.stopReason, "stop", `call ${call}: ${result.errorMessage}`);
+      assert.equal(integration.getReport().routeDecisions![0]!.security!.host, 1);
+    }
+    const evidence = f.hops.filter(r => new URL(r.url).pathname.endsWith("/evidence"));
+    assert.deepEqual(evidence.map(r => new URL(r.url).pathname), Array(3).fill(`/instances/${instance}/evidence`));
+    assert.equal(new Set(evidence.map(r => new URL(r.url).searchParams.get("nonce"))).size, 3);
+    assert.equal(f.hops.filter(r => r.method === "POST").length, 3);
+  } finally { await f.remove(); }
+});
+
+test("a rate-limited single-instance evidence request waits once for a Retry-After that fits before the invocation tokens expire", async () => {
+  const f = await fixture("rate-1");
+  try {
+    const integration = createChutesProvider({ policy: "trust-provider-and-host,host=current", catalogFetch: f.fetch, seams: { fetch: f.fetch, invoke: f.fetch, cpu: f.cpu } });
+    await integration.initializeCatalog();
+    const started = Date.now();
+    const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key" }).result();
+    assert.equal(result.stopReason, "stop", result.errorMessage);
+    assert.ok(Date.now() - started >= 1000);
+    assert.ok(integration.getReport().routeDecisions![0]!.security!.observed.some(line => line.startsWith("Waited 1 s for Chutes' evidence rate limit")));
+    const evidence = f.hops.filter(r => new URL(r.url).pathname.endsWith("/evidence"));
+    assert.equal(evidence.length, 2);
+    assert.notEqual(new URL(evidence[0]!.url).searchParams.get("nonce"), new URL(evidence[1]!.url).searchParams.get("nonce"));
+  } finally { await f.remove(); }
+});
+
+test("Retry-After is delta-seconds or an HTTP-date and nothing else", () => {
+  const now = Date.UTC(1994, 10, 6, 8, 49, 0);
+  for (const [value, expected] of [
+    ["120", 120000], ["0000120", 120000], ["0", 0], [" 5 ", 5000],
+    ["Sun, 06 Nov 1994 08:49:37 GMT", 37000], ["Sunday, 06-Nov-94 08:49:37 GMT", 37000], ["Sun Nov  6 08:49:37 1994", 37000],
+    ["Sun, 06 Nov 1994 08:48:00 GMT", 0],
+    ["-1", undefined], ["1.5", undefined], ["+5", undefined], ["1e3", undefined], ["", undefined], [null, undefined],
+    ["9".repeat(30), undefined], ["9007199254740993", undefined],
+    ["1994-11-06T08:49:37Z", undefined], ["Sun, 06 Nov 1994 08:49:37 +0000", undefined], ["Sun, 31 Feb 1994 08:49:37 GMT", undefined],
+    ["Mon, 06 Nov 1994 08:49:37 GMT", undefined], ["Sun, 06 Nov 1994 24:00:00 GMT", undefined], ["tomorrow", undefined],
+  ] as const) assert.equal(retryAfterMs(value, now), expected, String(value));
+});
+
+test("a long, missing or repeated Retry-After ends selection with the rate-limited rejection and tries no other instance", async () => {
+  for (const [fault, attempts] of [["rate-long", 1], ["rate-date", 1], ["rate-none", 1], ["rate-twice", 2], ["rate-two-instances", 1],
+    ["rate-zeros", 1], ["rate-negative", 1], ["rate-huge", 1], ["rate-iso", 1]] as const) {
+    const f = await fixture(fault);
+    try {
+      const integration = createChutesProvider({ policy: "trust-provider-and-host,host=current", catalogFetch: f.fetch, seams: { fetch: f.fetch, invoke: f.fetch, cpu: f.cpu } });
+      await integration.initializeCatalog();
+      const started = Date.now();
+      const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key" }).result();
+      assert.equal(result.errorMessage, "TEE_POLICY_ROUTE_REJECTED", fault);
+      assert.ok(Date.now() - started < 5000, fault);
+      assert.equal(f.hops.filter(r => new URL(r.url).pathname.endsWith("/evidence")).length, attempts, fault);
+      assert.equal(f.hops.some(r => r.method === "POST"), false, fault);
+      const text = formatProviderReport(integration.getReport());
+      assert.match(text, /TEE_ATTESTATION_REJECTED \(upstream: HTTP 429 rate-limited\)/, fault);
+      assert.ok(!text.includes("private-prompt"), fault);
+    } finally { await f.remove(); }
+  }
 });
 
 test("Pi's thinking level switches Chutes reasoning on and off through the sealed chat template", async () => {

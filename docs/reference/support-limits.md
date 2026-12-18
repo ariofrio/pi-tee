@@ -25,7 +25,7 @@ Use the locked Node 24 workspace and Pi 1.0.4. Local NVIDIA and Tinfoil CPU/rele
 | Tinfoil immutable cache | 96 MiB / 128 entries; [cache](../../packages/tinfoil/src/public-build.ts) |
 | NVIDIA local verifier | One worker per GPU, at most eight per process; 120 seconds and 256 MiB JavaScript heap each; [verifier](../../packages/core/src/nvidia-verifier.ts) |
 | NVIDIA reference-manifest cache | 1 hour / 8 MiB, filled only from runs NVIDIA's verifier accepted; [verifier](../../packages/core/src/nvidia-verifier.ts) |
-| Chutes admission | Minimum of invocation-token expiry and fresh challenge +60 seconds; rechecked after hooks/encryption |
+| Chutes admission | Minimum of invocation-token expiry and fresh challenge +60 seconds; rechecked after hooks/encryption. One evidence `Retry-After` wait per request, only if 15 seconds of token life would remain |
 | Privatemode bootstrap/admission | 60 seconds; isolated worker disposed on cancellation/error; network/decrypted chunks use backpressure |
 
 Unsupported request fields, hosted tools, transport overrides and remote media are rejected after Pi payload hooks. Inline base64 PNG/JPEG/WebP/GIF is the allowed image form. Requests cannot enable provider storage (`store` may only be false). Every text/tool output crosses signature or encrypted-frame authentication before exposure. Limits address memory/availability, not output correctness.
