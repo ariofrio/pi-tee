@@ -36,7 +36,7 @@ Pins cover the uncompressed modules, since gzip output varies between zlib versi
 
 The triplet removes vcpkg and Emscripten source paths from objects. A hash-locked [port patch](patches/vcpkg-openssl-fixed-paths.patch) and a triplet option fix the OpenSSL module/engine and libxml2 catalog paths that would otherwise embed the build root.
 
-Maintainers need Git, CMake, a C/C++ host toolchain, Rust 1.90.0 with the `wasm32-unknown-emscripten` target, and Go. `PI_TEE_BUILD_CARGO` selects Cargo; `PI_TEE_WASM_BUILD_DIR` selects the build directory. The build also writes a `THIRD_PARTY_LICENSES.txt` beside each module: [NVIDIA's](../../packages/core/wasm/THIRD_PARTY_LICENSES.txt) covers NVIDIA, the Emscripten runtime, every vcpkg port and Rust crate linked into it, and [the helper's](../../packages/tinfoil/wasm/THIRD_PARTY_LICENSES.txt) every Go module.
+Maintainers need Git, CMake, a C/C++ host toolchain, Rust 1.90.0 with the `wasm32-unknown-emscripten` target, and Go. `PI_TEE_BUILD_CARGO` selects Cargo; `PI_TEE_WASM_BUILD_DIR` selects the build directory. The build also writes third-party notices beside each module: [NVIDIA's](../../packages/core/wasm/THIRD_PARTY_LICENSES.txt) cover NVIDIA, the Emscripten runtime, every vcpkg port and Rust crate linked into it, and [the public-build helper's](../../packages/tinfoil/wasm/THIRD_PARTY_LICENSES.txt) and [the SEV-SNP report verifier's](../../packages/core/wasm/SNP_THIRD_PARTY_LICENSES.txt) cover every Go module in each.
 
 ## Checks
 
