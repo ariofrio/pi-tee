@@ -17,7 +17,7 @@ Use `/login privatemode`; Pi's stored key wins over `PRIVATEMODE_API_KEY`. `/log
 
 A2/H3/G3/X3. Exact manifest pins and fresh Coordinator/mesh key checks do not establish fresh workers, complete GPUs or metadata-only handling. Read the [provider guide](https://github.com/ariofrio/pi-tee/blob/main/docs/providers/privatemode.md) for admitting policies, exact credentials/plaintext recipients and diagnosis; [policy](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/policy.md) defines syntax/migration. Catalogs and earlier runs never authorize a new request.
 
-Permitted Intel requests from the Coordinator SDK use the [shared Intel collateral cache](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/hardware-policy.md#intel-tdx). Appraisal requires [private local storage](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/commands-settings.md) for these inputs; the verifier rechecks them for each quote.
+Permitted Intel requests from the Coordinator SDK use the [shared Intel collateral cache](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/hardware-policy.md#intel-tdx). Without POSIX ownership checks the client fetches fresh inputs instead of using [private local storage](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/commands-settings.md). The verifier rechecks them for each quote.
 
 These protections cover this provider's dispatches. Local code and other Pi providers/tools can transmit conversation plaintext. [Security boundary](https://github.com/ariofrio/pi-tee/blob/main/SECURITY.md), [runtime/response limits](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/support-limits.md), [qualification evidence](https://github.com/ariofrio/pi-tee/blob/main/docs/evidence/README.md).
 
