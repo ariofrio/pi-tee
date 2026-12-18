@@ -9,6 +9,7 @@ import { normalizeContext, Type } from "@earendil-works/pi-ai/compat";
 import type { Collateral, VerifiedReport } from "@phala/dcap-qvl";
 import { createChutesProvider } from "../packages/chutes/src/index.js";
 import { retryAfterMs } from "../packages/chutes/src/transport.js";
+import { hasDuplicateMembers } from "../packages/chutes/src/evidence.js";
 import { formatProviderReport } from "../packages/core/src/status.js";
 import { acceptRequest, serverStream } from "./chutes-crypto-fixture.js";
 
@@ -16,6 +17,8 @@ const modelId = "test/Chat-TEE";
 const chute = "08901219-159f-55a7-87cf-9d0d02744668";
 const instance = "d91710da-1c0e-450a-aaee-8b925783d233";
 const otherInstance = "5c0d3a8e-7f61-4b2a-9e45-0c6f1d2b8a93";
+const otherChute = "b7b1b4f3-284f-52f6-99c1-65097fab1ad5";
+const configId = "launch-config-1";
 const raw = { id: modelId, chute_id: chute, confidential_compute: true, context_length: 8192, max_output_length: 1024, supported_features: ["tools", "reasoning"] };
 const context = normalizeContext({ messages: [{ role: "user", content: "private-prompt-π", timestamp: 1 }] });
 
@@ -38,7 +41,7 @@ async function fixture(fault?: string, model = raw) {
     const url = new URL(request.url);
     if (url.pathname === "/v1/models") return Response.json({ data: [model] });
     if (url.pathname === `/e2e/instances/${chute}`) return Response.json({ nonce_expires_in: fault === "stale" ? 0 : 55,
-      instances: [{ instance_id: instance, e2e_pubkey: publicKey, nonces: ["single-use-invocation-token"] },
+      instances: [{ instance_id: instance, e2e_pubkey: publicKey, nonces: ["single-use-invocation-token"], config_id: fault === "v16-other-config" ? "launch-config-2" : configId },
         ...fault === "rate-two-instances" ? [{ instance_id: otherInstance, e2e_pubkey: publicKey, nonces: ["other-invocation-token"] }] : []] });
     // The single-instance route answers 429 when the account's evidence budget is spent.
     if (url.pathname.endsWith("/evidence") && url.pathname.startsWith("/instances/") && fault?.startsWith("rate-")
@@ -58,7 +61,15 @@ async function fixture(fault?: string, model = raw) {
       Buffer.from("939a7233f79c4ca9940a0db3957f0607", "hex").copy(quote, 12);
       Buffer.from(fault === "floor" ? "020102" : "030102", "hex").copy(quote, 48);
       Buffer.from("0000001000000000", "hex").copy(quote, 168);
-      createHash("sha256").update((fault === "nonce" ? "00".repeat(32) : nonce) + publicKey).digest().copy(quote, 568);
+      // VM image 1.6.0 binds the workload and the exact GPU/NVSwitch evidence strings with the nonce and key.
+      const v16 = fault?.startsWith("v16-") || fault === "v16";
+      const sha = (value: string | Buffer) => createHash("sha256").update(value).digest();
+      const n = sha((fault === "nonce" ? "00".repeat(32) : nonce) + publicKey);
+      const workload = { image_digest: `sha256:${"ab".repeat(32)}`, chute_id: fault === "v16-other-chute" ? otherChute : chute, config_id: configId };
+      const gpuRaw = '[{"arch": "HOPPER", "evidence": "synthetic-gpu"}]';
+      const switchRaw = "[]";
+      const bound = sha(Buffer.concat([n, Buffer.from("ab".repeat(32), "hex"), sha(workload.chute_id), sha(workload.config_id), sha(gpuRaw), sha(switchRaw)]));
+      ((v16 && fault !== "v16-legacy-report") || fault === "legacy-bound-report" ? bound : n).copy(quote, 568);
       createHash("sha256").update(cert.publicKey.export({ type: "spki", format: "der" })).digest().copy(quote, 600);
       if (fault === "key") quote[568] = quote[568]! ^ 1;
       const quoted = quote.toString("base64");
@@ -66,9 +77,19 @@ async function fixture(fault?: string, model = raw) {
       const other = Buffer.from(quote.map((byte, index) => index === quote.length - 1 ? byte ^ 1 : byte)).toString("base64");
       const signedQuote = fault === "legacy-signed-quote" ? { tdx_quote: quoted } : fault === "signed-quote" ? { quote: other }
         : fault === "both-signed-quotes" ? { quote: quoted, tdx_quote: other } : fault === "no-signed-quote" ? {} : { quote: quoted };
-      const body = Buffer.from(JSON.stringify({ nonce, evidence: { ...signedQuote, nvtrust_evidence: "[]" } }));
+      const signedEvidence = !v16 ? { ...signedQuote, nvtrust_evidence: "[]", ...fault === "legacy-gpu-evidence-body" ? { gpu_evidence: "[]" } : {} }
+        : { ...fault === "v16-tdx-quote" ? { tdx_quote: quoted } : signedQuote,
+          ...fault === "v16-nvtrust-body" ? { nvtrust_evidence: gpuRaw } : { gpu_evidence: fault === "v16-raw-mismatch" ? "[]" : gpuRaw },
+          ...fault === "v16-both-gpu-fields" ? { nvtrust_evidence: gpuRaw } : {},
+          nvswitch_evidence: switchRaw, workload: fault === "v16-signed-workload" ? { ...workload, config_id: "launch-config-2" } : workload };
+      // A duplicate member that JSON.parse would silently drop in favour of the last one.
+      const signedText = JSON.stringify({ nonce, evidence: signedEvidence });
+      const body = Buffer.from(fault === "dup-quote" || fault === "v16-dup-quote" ? signedText.replace('"evidence":{', `"evidence":{"quote":"${other}",`)
+        : fault === "dup-nonce" ? signedText.replace('{"nonce":', `{"nonce":"${"00".repeat(32)}","nonce":`) : signedText);
       const entry = { instance_id: fault === "outside" ? "unverified-recipient" : single ? null : instance, tee_type: "tdx", quote: quoted,
-        certificate: cert.raw.toString("base64"), signature: sign("sha256", body, signingKey).toString("base64"), attested_body: body.toString("base64"), gpu_evidence: [] };
+        certificate: cert.raw.toString("base64"), signature: sign("sha256", body, signingKey).toString("base64"), attested_body: body.toString("base64"),
+        ...v16 ? { workload, gpu_evidence: fault === "v16-parsed-gpus" ? [] : JSON.parse(gpuRaw), gpu_evidence_raw: gpuRaw, nvswitch_evidence_raw: switchRaw }
+          : { workload: null, gpu_evidence: [], gpu_evidence_raw: "[]", nvswitch_evidence_raw: null } };
       return Response.json(single ? entry : { evidence: [entry] });
     }
     assert.equal(url.href, "https://api.chutes.ai/e2e/invoke");
@@ -246,6 +267,42 @@ test("the signed evidence body binds the appraised quote under either Chutes fie
       await integration.initializeCatalog();
       const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key" }).result();
       assert.equal(result.stopReason, "stop", `${fault}: ${result.errorMessage}`);
+    } finally { await f.remove(); }
+  }
+});
+
+test("duplicate member names are found at any depth, including escaped spellings", () => {
+  assert.equal(hasDuplicateMembers('{"a":1,"b":{"c":"x","d":[{"e":1}]},"f":"}{,\\""}'), false);
+  assert.equal(hasDuplicateMembers('{"a":{"quote":"x","quote":"y"}}'), true);
+  assert.equal(hasDuplicateMembers('{"nonce":"x","\\u006eonce":"y"}'), true);
+  assert.equal(hasDuplicateMembers('[{"a":1},{"a":2}]'), false);
+  assert.equal(hasDuplicateMembers('{"a":["a","a"],"b":"a"}'), false);
+});
+
+test("VM image 1.6.0 evidence binds the nonce and key through its workload layout at the same level", async () => {
+  const f = await fixture("v16");
+  try {
+    const integration = createChutesProvider({ policy: "trust-provider-and-host,host=current", catalogFetch: f.fetch, seams: { fetch: f.fetch, invoke: f.fetch, cpu: f.cpu } });
+    await integration.initializeCatalog();
+    const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key" }).result();
+    assert.equal(result.stopReason, "stop", result.errorMessage);
+    const levels = integration.getReport().routeDecisions![0]!.security!;
+    assert.deepEqual([levels.code, levels.host, levels.gpu, levels.egress], [3, 1, 3, 3]);
+    assert.ok(levels.observed.some(line => line.includes(`sha256:${"ab".repeat(32)}`) && line.includes("launch-config-1")));
+  } finally { await f.remove(); }
+});
+
+test("mixed, ambiguous, duplicated or misbound 1.6.0 and earlier evidence layouts never receive a prompt", async () => {
+  for (const fault of ["v16-legacy-report", "legacy-bound-report", "v16-nvtrust-body", "v16-both-gpu-fields", "legacy-gpu-evidence-body",
+    "v16-signed-workload", "v16-raw-mismatch", "v16-parsed-gpus", "v16-other-chute", "v16-other-config", "v16-tdx-quote",
+    "dup-quote", "v16-dup-quote", "dup-nonce"]) {
+    const f = await fixture(fault);
+    try {
+      const integration = createChutesProvider({ policy: "trust-provider-and-host,host=current", catalogFetch: f.fetch, seams: { fetch: f.fetch, invoke: f.fetch, cpu: f.cpu } });
+      await integration.initializeCatalog();
+      const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key" }).result();
+      assert.equal(result.stopReason, "error", fault);
+      assert.equal(f.hops.some(r => r.method === "POST"), false, fault);
     } finally { await f.remove(); }
   }
 });

@@ -34,4 +34,13 @@ A 429 carries `retry-after`, `content-type`, `content-length`, `server`, `via` a
 - **Retry-After waiting.** Synthetic tests cover the wait; no live request was rate-limited on the single-instance route.
 - **Intermittent response failures.** Some Gemma requests on Bun and Node failed with `TEE_RESPONSE_REJECTED` after admission. This came from how pi-tee read the end of Chutes' response stream, not from evidence.
 
+## VM image 1.6.0 layout
+
+[sek8s 1.6.0](https://github.com/chutesai/sek8s/blob/2fd9a1e7da7a3b7ed6f5b8f6f19b7c75f72845e0/changelogs/vm/CHANGELOG.md), released 2026-12-17, changes the quote of an instance that carries `workload`:
+
+- **Report data.** Its first half becomes `sha256(n ‖ image digest ‖ sha256(chute_id) ‖ sha256(config_id) ‖ sha256(gpu_evidence_raw) ‖ sha256(nvswitch_evidence_raw))`, where `n = sha256(nonce + e2e_pubkey)` is the earlier value. The guest computes it in [`bind_nonce()`](https://github.com/chutesai/sek8s/blob/2fd9a1e7da7a3b7ed6f5b8f6f19b7c75f72845e0/src/sek8s/sek8s/workload/digest.py) and Chutes' reference verifier checks it in [`expected_values()`](https://github.com/chutesai/sek8s/blob/2fd9a1e7da7a3b7ed6f5b8f6f19b7c75f72845e0/tools/tee-verify/verify_chute.py#L335-L347).
+- **Signed body.** The guest's attestation response becomes `{quote, gpu_evidence, nvswitch_evidence, workload}`, with the evidence as strings ([`AttestationResponse`](https://github.com/chutesai/sek8s/blob/2fd9a1e7da7a3b7ed6f5b8f6f19b7c75f72845e0/src/sek8s/sek8s/responses.py)). The chutes SDK still wraps it as `{evidence, nonce}` with the caller's nonce.
+
+Every instance sampled on 2026-12-18 still used the earlier layout: `workload: null`, the signed `nvtrust_evidence` equal to the entry's `gpu_evidence_raw`, and `nvswitch_evidence_raw: null`. Support for the new layout is therefore checked against these sources and synthetic evidence only.
+
 No credential, invocation token, nonce, quote, prompt or response is recorded here. Raw probe logs are kept privately.

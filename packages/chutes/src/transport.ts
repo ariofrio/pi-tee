@@ -125,7 +125,7 @@ export async function openChutesTransport(apiKey: string, model: string, signal:
       if (evidence.instance_id !== undefined && evidence.instance_id !== null && evidence.instance_id !== id) continue;
       const publicKey = String(item.e2e_pubkey);
       let rating: Awaited<ReturnType<typeof verifyChutesInstance>>;
-      try { rating = await verifyChutesInstance(evidence, publicKey, nonce, bound, seams.cpu); }
+      try { rating = await verifyChutesInstance(evidence, publicKey, nonce, bound, seams.cpu, { chuteId: chute, configId: item.config_id }); }
       catch { bound.throwIfAborted(); continue; }
       const security: RouteSecurity = { route: "chutes-e2ee", provider: "Chutes", cpuVerified: true,
         code: 3, host: rating.host, gpu: 3, egress: 3,
