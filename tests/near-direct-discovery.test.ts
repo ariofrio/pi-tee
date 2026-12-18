@@ -20,9 +20,9 @@ function discovery(models = [raw(glm), raw(qwen)], endpoints = [
   };
 }
 
-test("NEAR defaults to gateway without probing deprecated Direct, even for a registry match", async () => {
+test("a Gateway pin never probes deprecated Direct, even for a registry match", async () => {
   const urls: string[] = [], base = discovery([raw(glm)]);
-  const integration = createNearProvider({ policy: "trust-provider-and-host,host=current",
+  const integration = createNearProvider({ route: "gateway", policy: "trust-provider-and-host,host=current",
     catalogFetch: async (input, init) => { urls.push(String(input)); return base(input, init); },
     openSdkTransport: async () => { throw new TeeError("TEE_ATTESTATION_REJECTED"); },
     directSeams: () => { throw Error("unexpected Direct appraisal"); },
@@ -35,13 +35,13 @@ test("NEAR defaults to gateway without probing deprecated Direct, even for a reg
   assert.match(formatProviderReport(integration.getReport()), /Direct.*deprecated.*gateway only/i);
 });
 
-test("opt-in Direct retirement leaves only an independently qualifying gateway, with no replay", async () => {
+test("Direct retirement leaves only an independently qualifying gateway, with no replay", async () => {
   const model = "synthetic/model", domain = "retired.completions.near.ai";
   const base = discovery([raw(model)], [{ domain, models: [model] }]);
   for (const failure of ["registry", "empty", "host"] as const) for (const host of [1, 2] as const) {
     const sends: Request[] = [];
     let probes = 0;
-    const integration = createNearProvider({ route: "with-direct", policy: "trust-provider-and-host,host=current",
+    const integration = createNearProvider({ policy: "trust-provider-and-host,host=current",
       catalogFetch: async (input, init) => {
         if (String(input).endsWith("/endpoints")) {
           if (failure === "registry") return new Response(null, { status: 410 });
@@ -103,9 +103,13 @@ test("hostile registry hostnames cannot become direct candidates", async () => {
 // External quote-verifier and HTTP seams: real SDK binding/deployment checks,
 // real provider policy and native message conversion; no genuine quote signature.
 async function evidenceSeams(host = 2, unavailable?: string) {
-  const { readFile } = await import("node:fs/promises");
-  const { createHash } = await import("node:crypto");
-  const fixture = JSON.parse(await readFile("tests/fixtures/near-glm-direct-attestation.json", "utf8"));
+  const { createHash, generateKeyPairSync, randomBytes, sign } = await import("node:crypto");
+  const signing = generateKeyPairSync("ed25519");
+  const address = Buffer.from(signing.publicKey.export({ format: "jwk" }).x!, "base64url").toString("hex");
+  const hpke = generateKeyPairSync("x25519").publicKey.export({ format: "jwk" });
+  const config = Buffer.concat([Buffer.from("010020", "hex"), Buffer.from(hpke.x!, "base64url"), Buffer.from("00080001000100010003", "hex")]);
+  const fixture = { signing_address: address, signing_public_key: address, tls_cert_fingerprint: randomBytes(32).toString("hex"),
+    ohttp_attestation: { signing_algo: "ed25519", signing_key: address, key_config: config.toString("hex"), signature: sign(null, config, signing.privateKey).toString("hex") } };
   const requested: string[] = [], sends: string[] = [], closed: string[] = [];
   const hash = (algo: string, data: Uint8Array | string) => createHash(algo).update(data).digest();
   const directSeams = (target: { hostname: string; model: string }) => {
@@ -136,6 +140,93 @@ async function evidenceSeams(host = 2, unavailable?: string) {
   };
   return { directSeams, requested, sends, closed };
 }
+
+test("NEAR appraises concurrently, prefers Direct H1 to Gateway H2 and breaks ties in favor of Gateway", async () => {
+  const domain = "synthetic.completions.near.ai";
+  for (const gatewayHost of [2, 1] as const) {
+    const seam = await evidenceSeams(1);
+    let gatewayPending = false, overlapped = false, gatewayClosed = 0;
+    let approved!: () => void;
+    const directReady = new Promise<void>(resolve => { approved = resolve; });
+    const integration = createNearProvider({ policy: "trust-provider-and-host,host=outdated-firmware",
+      catalogFetch: discovery([raw(glm)], [{ domain, models: [glm] }]),
+      directSeams: target => {
+        overlapped = gatewayPending;
+        const boundary = seam.directSeams(target);
+        boundary.channel.approve = () => { setImmediate(approved); };
+        return boundary;
+      },
+      openSdkTransport: async ({ signal }) => {
+        gatewayPending = true;
+        // Let Direct finish first in the tie case; arrival order cannot decide the winner.
+        if (gatewayHost === 1) await Promise.race([directReady, new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))]);
+        else await Promise.resolve();
+        gatewayPending = false;
+        return {
+          security: { route: "near-gateway", provider: "NEAR", cpuVerified: true, code: 3, host: gatewayHost, gpu: 3, egress: 3, observed: [] },
+          dispose: () => { gatewayClosed++; },
+          fetch: async () => { seam.sends.push("gateway"); throw Error("synthetic inference boundary"); },
+        };
+      },
+    });
+    await integration.initializeCatalog();
+    await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key", timeoutMs: 30000 }).result();
+    assert.equal(overlapped, true);
+    assert.deepEqual(seam.sends, [gatewayHost === 2 ? domain : "gateway"]);
+    assert.deepEqual(seam.closed, [domain]);
+    assert.equal(gatewayClosed, 1);
+    const decisions = integration.getReport().routeDecisions!;
+    assert.equal(decisions.filter(r => r.accepted).length, 2);
+    assert.equal(decisions.find(r => r.picked)?.route, gatewayHost === 2 ? "near-direct" : "near-gateway");
+  }
+});
+
+test("slow Direct hosts share a budget and close before the qualifying Gateway sends within the caller deadline", async () => {
+  const events: string[] = [];
+  const hosts = ["slow", "later"].map(name => ({ domain: name + ".completions.near.ai", models: [glm] }));
+  const integration = createNearProvider({ policy: "trust-provider-and-host,host=current", catalogFetch: discovery([raw(glm)], hosts),
+    directSeams: target => ({ channel: {
+      request: async () => { events.push(target.hostname); return new Promise<never>(() => {}); },
+      fetch: async () => { events.push("direct send"); throw Error(); },
+      approve() {}, close() { events.push("closed"); },
+    } }),
+    openSdkTransport: async () => {
+      events.push("gateway appraisal");
+      return {
+        security: { route: "near-gateway", provider: "NEAR", cpuVerified: true, code: 3, host: 1, gpu: 3, egress: 3, observed: [] },
+        fetch: async () => { events.push("gateway send"); return new Response(null, { status: 503 }); },
+      };
+    },
+  });
+  await integration.initializeCatalog();
+  const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key", timeoutMs: 1500 }).result();
+  assert.notEqual(result.stopReason, "aborted");
+  assert.deepEqual(events, ["gateway appraisal", hosts[0]!.domain, "closed", "gateway send"]);
+  assert.match(formatProviderReport(integration.getReport()), /Direct appraisal budget exhausted/);
+});
+
+test("cancelling concurrent NEAR appraisal disposes even a late Gateway session without sending", async () => {
+  const controller = new AbortController();
+  let gatewayClosed = 0, directClosed = 0, sends = 0;
+  const integration = createNearProvider({ policy: "trust-provider-and-host", catalogFetch: discovery([raw(glm)]),
+    directSeams: () => ({ channel: {
+      request: async () => { controller.abort(); throw Error(); },
+      fetch: async () => { sends++; throw Error(); },
+      approve() {}, close() { directClosed++; },
+    } }),
+    openSdkTransport: async ({ signal }) => {
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => setImmediate(resolve), { once: true }));
+      return {
+        security: { route: "near-gateway", provider: "NEAR", cpuVerified: true, code: 3, host: 1, gpu: 3, egress: 3, observed: [] },
+        fetch: async () => { sends++; throw Error(); }, dispose: () => { gatewayClosed++; },
+      };
+    },
+  });
+  await integration.initializeCatalog();
+  const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key", signal: controller.signal }).result();
+  assert.equal(result.stopReason, "aborted");
+  assert.deepEqual({ sends, gatewayClosed, directClosed }, { sends: 0, gatewayClosed: 1, directClosed: 1 });
+});
 
 test("a below-floor direct instance is H2, rejected before prompt by host=current and admitted by outdated-firmware", async () => {
   for (const current of [true, false]) {
@@ -220,7 +311,7 @@ test("direct availability does not authorize the gateway or survive offline snap
   };
   let gatewayOpened = 0;
   const seam = await evidenceSeams(1);
-  const online = createNearProvider({ route: "with-direct", policy: "trust-provider-and-host", catalogFetch, ...seam,
+  const online = createNearProvider({ policy: "trust-provider-and-host", catalogFetch, ...seam,
     openSdkTransport: async () => { gatewayOpened++; throw Error("unsupported gateway protocol"); },
   });
   await online.initializeCatalog();
@@ -236,7 +327,7 @@ test("direct availability does not authorize the gateway or survive offline snap
     publish: async publication => { if (publication.persist) stored = publication.persist; publication.update?.(); return true; },
   });
   assert.equal(stored.models[0].sdkTransportAvailable, false);
-  for (const route of [undefined, "direct", "gateway", "with-direct"] as const) {
+  for (const route of [undefined, "direct", "gateway"] as const) {
     const offline = createNearProvider({ route, policy: "trust-provider-and-host", catalogFetch: async () => { throw Error("offline"); } });
     await offline.provider.refreshModels!({ allowNetwork: false, signal: new AbortController().signal, stored,
       publish: async publication => { publication.update?.(); return true; },

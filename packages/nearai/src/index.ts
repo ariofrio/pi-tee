@@ -1,6 +1,6 @@
 import {
   assessRoute, compareRoutes, RouteFailure, RouteRejection, createTeeProvider, describeUpstream, resolveModelVisibility, resolvePolicy, TeeError, upstreamFailure,
-  type ModelVisibility, type UpstreamCause, type PolicyMode, type ProviderDefinition, type RouteSecurity, type SecurityPolicy,
+  type ModelVisibility, type UpstreamCause, type PolicyMode, type ProviderDefinition, type RouteSecurity, type TeeRouteDefinition,
 } from "pi-tee-core";
 import { NEAR_BASE_URL } from "./catalog.js";
 import { openNearGatewayTransport, type NearGatewaySeams } from "./gateway.js";
@@ -62,8 +62,8 @@ function directFailureReason(error: unknown, timedOut: boolean): string {
 
 export function createNearProvider(options: {
   policy?: PolicyMode;
-  /** Gateway only by default. Opt in to comparing deprecated Direct, or pin it for qualification. */
-  route?: "gateway" | "with-direct" | "direct";
+  /** Compare both routes by default, or pin one for qualification. */
+  route?: "gateway" | "direct";
   modelVisibility?: ModelVisibility;
   catalogFetch?: typeof globalThis.fetch;
   directSeams?: (target: NearDirectTarget) => Parameters<typeof openDirectNearTransport>[3];
@@ -73,11 +73,11 @@ export function createNearProvider(options: {
   for (const variable of ["PI_NEARAI_POLICY", "PI_NEARAI_ROUTE"]) {
     if (process.env[variable] !== undefined) throw new TeeError("TEE_POLICY_INVALID", `${variable} was removed; use PI_TEE_POLICY. Routes are selected by verified levels.`);
   }
-  const route = options.route ?? "gateway";
-  if (route !== "gateway" && route !== "with-direct" && route !== "direct") throw new TeeError("TEE_ROUTE_INVALID");
+  const route = options.route;
+  if (route !== undefined && route !== "gateway" && route !== "direct") throw new TeeError("TEE_ROUTE_INVALID");
   const routing = route === "gateway" ? "Gateway only; Direct discovery is disabled."
     : route === "direct" ? "Direct only; no gateway fallback."
-    : "If Direct is unavailable, the gateway must independently meet the same policy.";
+    : "Compare both routes under the same policy; prefer Gateway at equal levels or if Direct is unavailable.";
   const policy = options.policy ?? resolvePolicy(process.env.PI_TEE_POLICY);
   const potential = { provider: "NEAR", cpuVerified: true, code: 3 as const, host: 1 as const, gpu: 3 as const, egress: 3 as const, observed: [] };
   const directModelIds: string[] = [];
@@ -90,7 +90,8 @@ export function createNearProvider(options: {
       const models = await loadNearCatalog(value, context);
       if (route === "gateway") return models;
       try {
-        directEndpoints = await discoverNearDirectEndpoints(models, context);
+        const signal = route === "direct" ? context.signal : AbortSignal.any([context.signal, AbortSignal.timeout(2000)]);
+        directEndpoints = await discoverNearDirectEndpoints(models, { ...context, signal });
         discoveryNotes = [`Direct discovery: ${directEndpoints.size} catalog/registry candidates; levels are unestablished until per-request appraisal.`];
       } catch {
         directEndpoints = new Map();
@@ -101,27 +102,49 @@ export function createNearProvider(options: {
     }, requireDeclaredTee: true, catalogFetch: options.catalogFetch,
     assumptions: [`NEAR Direct is deprecated (support ends 2026-12-18). ${routing}`, ...NEAR_ASSUMPTIONS],
     openSdkTransport: options.openSdkTransport ?? (async () => { throw new TeeError("TEE_POLICY_ROUTE_REJECTED"); }),
+    parallelRoutes: true,
     routes: [
+      ...(route === "direct" ? [] : [{ id: "near-gateway", potential: { ...potential, route: "near-gateway" },
+        openSession: async ({ apiKey, signal, model }: { apiKey: string; signal: AbortSignal; model: { id: string } }) => {
+          assertNearRuntime();
+          const transport = options.openSdkTransport ? await options.openSdkTransport({ apiKey, signal, model: model as import("pi-tee-core").TeeCatalogModel }) as import("pi-tee-core").SdkTransport & { security?: import("pi-tee-core").RouteSecurity } : await openNearGatewayTransport(apiKey, signal, model.id, options.gatewaySeams).catch((error: unknown) => {
+            const cause = nearUpstream(error);
+            if (!cause || signal.aborted || error instanceof RouteRejection || (error instanceof TeeError && error.upstream)) throw error;
+            throw new TeeError(error instanceof TeeError ? error.code : "TEE_ATTESTATION_REJECTED", undefined, cause);
+          });
+          if (!transport.security) { transport.dispose?.(); throw new TeeError("TEE_ATTESTATION_REJECTED"); }
+          return { security: transport.security, transport };
+        },
+      }]),
       ...(route === "gateway" ? [] : [{ id: "near-direct", potential: { ...potential, route: "near-direct" }, modelIds: directModelIds, available: () => true,
-        openSession: async ({ apiKey, signal, model, policy }: { apiKey: string; signal: AbortSignal; model: { id: string }; policy: SecurityPolicy }) => {
+        openSession: async ({ apiKey, signal, model, policy, remainingMs }: Parameters<TeeRouteDefinition["openSession"]>[0]) => {
           assertNearRuntime();
           const directNotes: string[] = [];
+          // Bound all Direct probes together when Gateway can serve this model.
+          // Only the current probe is cancelled, never a session already admitted.
+          const deadline = remainingMs === undefined || route === "direct" || model.sdkTransportAvailable === false ? Infinity
+            : performance.now() + Math.min(10_000, remainingMs / 2);
           let upstream: UpstreamCause | undefined;
           let picked: Awaited<ReturnType<typeof openDirectNearTransport>> | undefined;
           let rejected: RouteSecurity | undefined;
           try {
             for (const hostname of directEndpoints.get(model.id) ?? []) {
               const target = { model: model.id, hostname };
-              const bounded = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
+              const remaining = deadline - performance.now();
+              if (remaining <= 0) { directNotes.push("Direct appraisal budget exhausted."); break; }
+              const probe = new AbortController();
+              const timer = Number.isFinite(remaining) ? setTimeout(() => probe.abort(), remaining) : undefined;
+              const bounded = AbortSignal.any([signal, AbortSignal.timeout(120_000), probe.signal]);
               let transport: Awaited<ReturnType<typeof openDirectNearTransport>>;
               try { transport = await openDirectNearTransport(apiKey, bounded, target, options.directSeams?.(target)); }
               catch (error) {
                 signal.throwIfAborted();
+                if (probe.signal.aborted) { directNotes.push(`${hostname}: skipped (Direct appraisal budget exhausted).`); break; }
                 const cause = nearUpstream(error);
                 upstream ??= cause;
                 directNotes.push(`${hostname}: skipped (${directFailureReason(error, bounded.aborted)}${cause ? `; upstream: ${describeUpstream(cause)}` : ""}); no levels established.`);
                 continue;
-              }
+              } finally { clearTimeout(timer); }
               const assessed = assessRoute(policy, transport.security);
               if (!assessed.accepted) {
                 if (!rejected || compareRoutes(transport.security, rejected) < 0) rejected = transport.security;
@@ -139,18 +162,6 @@ export function createNearProvider(options: {
             }
             return { security: picked.security, transport: picked, notes: directNotes };
           } catch (error) { picked?.dispose?.(); throw error; }
-        },
-      }]),
-      ...(route === "direct" ? [] : [{ id: "near-gateway", potential: { ...potential, route: "near-gateway" },
-        openSession: async ({ apiKey, signal, model }: { apiKey: string; signal: AbortSignal; model: { id: string } }) => {
-          assertNearRuntime();
-          const transport = options.openSdkTransport ? await options.openSdkTransport({ apiKey, signal, model: model as import("pi-tee-core").TeeCatalogModel }) as import("pi-tee-core").SdkTransport & { security?: import("pi-tee-core").RouteSecurity } : await openNearGatewayTransport(apiKey, signal, model.id, options.gatewaySeams).catch((error: unknown) => {
-            const cause = nearUpstream(error);
-            if (!cause || signal.aborted || error instanceof RouteRejection || (error instanceof TeeError && error.upstream)) throw error;
-            throw new TeeError(error instanceof TeeError ? error.code : "TEE_ATTESTATION_REJECTED", undefined, cause);
-          });
-          if (!transport.security) { transport.dispose?.(); throw new TeeError("TEE_ATTESTATION_REJECTED"); }
-          return { security: transport.security, transport };
         },
       }]),
     ],

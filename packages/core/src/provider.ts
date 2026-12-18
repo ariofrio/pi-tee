@@ -54,6 +54,8 @@ export interface ProviderDefinition {
   apiKeyEnv: string;
   policy?: PolicyMode;
   routes?: readonly TeeRouteDefinition[];
+  /** Appraise independent routes concurrently. Fallback chains always run in order. */
+  parallelRoutes?: boolean;
   parseCatalog(value: unknown, context: { fetch: typeof globalThis.fetch; signal: AbortSignal }): TeeCatalogModel[] | Promise<TeeCatalogModel[]>;
   requireDeclaredTee?: boolean;
   modelVisibility?: ModelVisibility;
@@ -99,8 +101,9 @@ export interface TeeRouteDefinition {
   available?: (model: TeeCatalogModel) => boolean;
   limitations?: readonly string[];
   /** Appraise without prompt content; return the transport owning the checked keys.
-   * Core rechecks actual levels and disposes every losing candidate session. */
-  openSession(options: { apiKey: string; signal: AbortSignal; model: TeeCatalogModel; policy: SecurityPolicy }): Promise<{ security: RouteSecurity; transport: SdkTransport; admission?: PublicBuildAdmission; notes?: readonly string[] }>;
+   * Core rechecks actual levels and disposes every losing candidate session.
+   * remainingMs is the dispatch budget, absent for independent ratings samples. */
+  openSession(options: { apiKey: string; signal: AbortSignal; model: TeeCatalogModel; policy: SecurityPolicy; remainingMs?: number }): Promise<{ security: RouteSecurity; transport: SdkTransport; admission?: PublicBuildAdmission; notes?: readonly string[] }>;
 }
 
 export interface RatingsCatalog {
@@ -293,6 +296,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
     let transport: SdkTransport | undefined;
     const requestedTimeout = options?.timeoutMs;
     const timeout = typeof requestedTimeout === "number" && Number.isFinite(requestedTimeout) && requestedTimeout >= 0 ? Math.min(Math.floor(requestedTimeout), 600_000) : 600_000;
+    const deadline = performance.now() + timeout;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeout), ...(options?.signal ? [options.signal] : [])]);
     active.add(controller);
     const source = lazyStream(requested, async () => {
@@ -302,25 +306,28 @@ export function createTeeProvider(definition: ProviderDefinition) {
       if (!definition.routes && requestMode === "public-builds" && requestPolicy.egress === "none") throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
       const canonical = canonicalModel(catalog, requested);
       if (requestMode === "trust-provider-and-host" && !transportAvailable(canonical)) throw new TeeError("TEE_MODEL_TRANSPORT_UNAVAILABLE");
-      if (!options?.apiKey) throw new TeeError("TEE_API_KEY_REQUIRED");
+      const apiKey = options?.apiKey;
+      if (!apiKey) throw new TeeError("TEE_API_KEY_REQUIRED");
       let captured: { baseUrl?: string; fetch: typeof globalThis.fetch };
       if (definition.routes) {
         const decisions: RouteDecision[] = [];
         const sessions: { security: RouteSecurity; transport: SdkTransport; admission?: PublicBuildAdmission }[] = [];
         try {
-          for (const route of definition.routes) {
-            if (!routeAvailable(route, canonical)) continue;
+          const routes = definition.routes;
+          const appraise = async (route: TeeRouteDefinition) => {
+            if (!routeAvailable(route, canonical)) return;
             if (route.fallbackFor && sessions.some(session => session.security.route === route.fallbackFor)) {
               decisions.push({ route: route.id, accepted: false, picked: false, reason: `Not appraised: ${route.fallbackFor} qualifies. ${route.preferenceReason ?? "Preferred route qualifies."}`, trusts: [], gaps: [] });
-              continue;
+              return;
             }
             const possible = assessRoute(requestPolicy, route.potential);
             if (!possible.accepted) {
               decisions.push({ route: route.id, accepted: false, picked: false, reason: `Cannot qualify: ${possible.reason}`, trusts: [], gaps: [] });
-              continue;
+              return;
             }
             try {
-              const session = await route.openSession({ apiKey: options.apiKey, signal, model: structuredClone(canonical), policy: requestPolicy });
+              const session = await route.openSession({ apiKey, signal, model: structuredClone(canonical), policy: requestPolicy,
+                remainingMs: Math.max(0, deadline - performance.now()) });
               const evaluated = evaluateSession(route, requestPolicy, session.security);
               decisions.push({ ...evaluated, picked: false, notes: session.notes });
               if (session.security.route !== route.id || !evaluated.accepted) session.transport.dispose?.();
@@ -334,6 +341,18 @@ export function createTeeProvider(definition: ProviderDefinition) {
               const code = `${error instanceof TeeError ? error.code : "TEE_ATTESTATION_REJECTED"}${cause ? ` (upstream: ${describeUpstream(cause)})` : ""}`;
               decisions.push(rejected && !rejected.accepted ? { ...rejected, picked: false, notes } : { route: route.id, accepted: false, picked: false, reason: [code, ...(route.limitations ?? [])].join("; "), notes, trusts: [], gaps: [] });
             }
+          };
+          if (definition.parallelRoutes && !routes.some(route => route.fallbackFor)) {
+            // Drain even on abort so finally owns every returned session. Completion
+            // order must not change the configured tie-break or the status order.
+            const results = await Promise.allSettled(routes.map(appraise));
+            const failed = results.find(result => result.status === "rejected");
+            if (failed) throw failed.reason;
+            const order = (id: string) => routes.findIndex(route => route.id === id);
+            decisions.sort((a, b) => order(a.route) - order(b.route));
+            sessions.sort((a, b) => order(a.security.route) - order(b.security.route));
+          } else {
+            for (const route of routes) await appraise(route);
           }
           sessions.sort((a, b) => compareRoutes(a.security, b.security));
           const picked = sessions.shift();
@@ -391,7 +410,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
           if (!response.ok) causes.push(upstreamFailure("TEE_REQUEST_FAILED", response.status).upstream!);
           return observeBody(response, note);
         }, endpoint: `${baseUrl}/chat/completions`, model: canonical.id,
-        apiKey: options.apiKey, signal, onRejection: () => { rejection = "TEE_REQUEST_REJECTED"; },
+        apiKey, signal, onRejection: () => { rejection = "TEE_REQUEST_REJECTED"; },
       });
       return invoke({ ...canonical, baseUrl }, { ...options, signal, fetch, maxRetries: 0, headers: undefined, sessionId: undefined, cacheRetention: "none" });
     });
