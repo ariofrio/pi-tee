@@ -1,5 +1,8 @@
 import { readFile } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { gunzipSync } from "node:zlib";
+import { AMD_KDS_ORIGIN, amdKds, collateralLimit, TURIN_CRL_URL } from "./amd-kds.js";
+import type { Download } from "./collateral-store.js";
 import { snpMeetsFloors } from "./cpu-floors.js";
 import { TeeError } from "./policy.js";
 import { SNP_ARTIFACTS } from "./snp-artifacts.js";
@@ -15,8 +18,7 @@ export interface AuthenticatedSnpReport {
 export interface SnpReportInput { report: Uint8Array; vcek: Uint8Array; crl: Uint8Array; hostData: string }
 export type SnpReportVerifier = (input: SnpReportInput, signal: AbortSignal) => Promise<AuthenticatedSnpReport>;
 
-export const AMD_KDS_ORIGIN = "https://kdsintf.amd.com";
-export const TURIN_CRL_URL = `${AMD_KDS_ORIGIN}/vcek/v1/Turin/crl`;
+export { AMD_KDS_ORIGIN, TURIN_CRL_URL };
 export const SNP_REPORT_VERIFIER_DIGEST = SNP_ARTIFACTS["snp-report-verifier.wasm"];
 
 const reject = (): never => { throw new TeeError("TEE_CPU_POLICY_REJECTED"); };
@@ -98,48 +100,87 @@ async function fetchCollateral(url: string, fetch: typeof globalThis.fetch, sign
     const after = response.status === 429 && /^[0-9]{1,2}$/.test(header) ? Number(header) : NaN;
     if (!(after <= 15)) return response;
     void response.body?.cancel().catch(() => undefined);
-    await withAbort(new Promise(resolve => setTimeout(resolve, after * 1000)), signal);
+    await delay(after * 1000, undefined, { signal });
     return fetch(input, init);
   };
   const response = await fetchUpstream(patient, url, { signal, redirect: "error" }, "evidence", "TEE_ATTESTATION_REJECTED");
   return readBoundedBody(response.body, limit, signal);
 }
 
-// Certificates are immutable for a chip and TCB and are verified on every use.
-const vceks = new Map<string, Uint8Array>();
-// Concurrent appraisals of one chip share a download, per fetch implementation.
-// It has its own bounded lifetime, so one caller's cancellation cannot fail
-// another; each caller waits only as long as its own signal allows.
-const pending = new WeakMap<typeof globalThis.fetch, Map<string, Promise<Uint8Array>>>();
-function shared(url: string, fetch: typeof globalThis.fetch, signal: AbortSignal, limit: number) {
+// Hold each download through verification, not just until the body arrives.
+// A cancelled waiter cannot kill another appraisal's download or leave a
+// Retry-After timer running once the last waiter leaves.
+type Flight = { started: number; controller: AbortController; users: number; result: Promise<Download> };
+const pending = new WeakMap<typeof globalThis.fetch, Map<string, Flight>>();
+function shared(url: string, fetch: typeof globalThis.fetch, signal: AbortSignal, releases: (() => void)[]) {
+  signal.throwIfAborted();
   let downloads = pending.get(fetch);
   if (!downloads) pending.set(fetch, downloads = new Map());
-  let download = downloads.get(url);
-  if (!download) {
-    downloads.set(url, download = fetchCollateral(url, fetch, AbortSignal.timeout(30000), limit));
-    void download.catch(() => undefined).finally(() => downloads.delete(url));
+  let flight = downloads.get(url);
+  if (!flight || performance.now() - flight.started >= 30000) {
+    const controller = new AbortController();
+    const bounded = AbortSignal.any([controller.signal, AbortSignal.timeout(30000)]);
+    const result = fetchCollateral(url, fetch, bounded, collateralLimit(url)).then(bytes =>
+      ({ url, headers: {}, fetched: Date.now(), body: Buffer.from(bytes).toString("base64") }));
+    downloads.set(url, flight = { started: performance.now(), controller, users: 0, result });
   }
-  return withAbort(download, signal);
+  flight.users++;
+  releases.push(() => {
+    if (--flight.users === 0) {
+      if (downloads.get(url) === flight) downloads.delete(url);
+      flight.controller.abort();
+    }
+  });
+  return withAbort(flight.result, signal);
 }
+
+// Also cover non-overlapping reports in a single route comparison, even
+// without disk storage. No report, verifier verdict or credentials are shared.
+const comparisons = new WeakMap<AbortSignal, WeakMap<typeof globalThis.fetch, Map<string, Download>>>();
+function comparisonInputs(scope: AbortSignal, fetch: typeof globalThis.fetch) {
+  let byFetch = comparisons.get(scope);
+  if (!byFetch) comparisons.set(scope, byFetch = new WeakMap());
+  let inputs = byFetch.get(fetch);
+  if (!inputs) byFetch.set(fetch, inputs = new Map());
+  return inputs;
+}
+
 /**
  * Fetches the VCEK and CRL from AMD's KDS and authenticates the report with
  * the packaged verifier against the expected HOST_DATA.
  */
 export async function appraiseSnpReport(report: Uint8Array, hostData: string, options: {
-  signal: AbortSignal; fetch?: typeof globalThis.fetch; verify?: SnpReportVerifier;
+  signal: AbortSignal; comparison?: AbortSignal; fetch?: typeof globalThis.fetch; verify?: SnpReportVerifier;
 }): Promise<{ authenticated: AuthenticatedSnpReport; host: 1 | 2; observed: string[] }> {
   if (!isHex(hostData, 32)) reject();
-  const signal = AbortSignal.any([options.signal, AbortSignal.timeout(60000)]);
+  const done = new AbortController();
+  const signal = AbortSignal.any([options.signal, done.signal, AbortSignal.timeout(60000)]);
   const fetch = options.fetch ?? globalThis.fetch;
   const vcekUrl = turinVcekUrl(report);
-  const [vcek, crl] = await withAbort(Promise.all([
-    vceks.get(vcekUrl) ?? shared(vcekUrl, fetch, signal, 16 * 1024),
-    fetchCollateral(TURIN_CRL_URL, fetch, signal, 64 * 1024),
-  ]), signal);
-  const authenticated = checked(await (options.verify ?? runSnpReportVerifier)({ report, vcek, crl, hostData }, signal), hostData);
-  if (!options.fetch && !options.verify) {
-    if (vceks.size >= 64) vceks.delete(vceks.keys().next().value!);
-    vceks.set(vcekUrl, vcek);
+  // Injected network/verifier seams must never populate or read the real store.
+  const store = !options.fetch && !options.verify ? amdKds({ signal }) : undefined;
+  const inputs = options.comparison && comparisonInputs(options.comparison, fetch);
+  const releases: (() => void)[] = [];
+  const get = async (url: string) => {
+    const load = async () => {
+      const staged = inputs?.get(url);
+      if (staged && staged.fetched <= Date.now() && Date.now() - staged.fetched < 30000) return staged;
+      const fresh = await shared(url, fetch, signal, releases);
+      if (inputs && inputs.size < 128) inputs.set(url, fresh);
+      return fresh;
+    };
+    const entry = await (store ? store.get(url, load) : load());
+    return Buffer.from(entry.body, "base64");
+  };
+  try {
+    const [vcek, crl] = await Promise.all([get(vcekUrl), get(TURIN_CRL_URL)]);
+    signal.throwIfAborted();
+    const authenticated = checked(await (options.verify ?? runSnpReportVerifier)({ report, vcek, crl, hostData }, signal), hostData);
+    signal.throwIfAborted();
+    await store?.commit();
+    return { authenticated, ...rateAuthenticatedSnpHost(authenticated) };
+  } finally {
+    done.abort();
+    for (const release of releases) release();
   }
-  return { authenticated, ...rateAuthenticatedSnpHost(authenticated) };
 }

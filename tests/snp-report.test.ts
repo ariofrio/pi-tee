@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { isBuiltin } from "node:module";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { AsnSerializer, OctetString } from "@peculiar/asn1-schema";
+import { Certificate, CertificateList, CRLNumber, Extension, Time } from "@peculiar/asn1-x509";
 import { test } from "node:test";
 import { runSnpReportVerifier } from "pi-tee-core";
 import { appraiseSnpReport, rateAuthenticatedSnpHost, turinVcekUrl, TURIN_CRL_URL, type AuthenticatedSnpReport } from "../packages/core/src/snp-report.js";
@@ -86,6 +90,60 @@ test("KDS rate limits are waited out once within Retry-After, and concurrent app
   }
 });
 
+test("staggered SNP appraisals share both downloads through verification but authenticate separately", async () => {
+  for (const stage of ["crl", "verification"]) {
+    const fetched: string[] = [];
+    let release!: () => void, entered!: () => void;
+    const waiting = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const fetch = (async (url: RequestInfo | URL) => {
+      fetched.push(String(url));
+      if (stage === "crl" && String(url) === TURIN_CRL_URL) { entered(); await gate; }
+      return new Response(Uint8Array.of(String(url) === TURIN_CRL_URL ? 2 : 1));
+    }) as typeof globalThis.fetch;
+    const report = syntheticSnpReport();
+    let verified = 0;
+    const run = (reject: boolean) => appraiseSnpReport(report, "cd".repeat(32), {
+      fetch, signal: AbortSignal.timeout(5000), verify: async ({ vcek, crl }) => {
+        verified++;
+        assert.deepEqual([...vcek, ...crl], [1, 2]);
+        if (stage === "verification" && reject) { entered(); await gate; }
+        return reject ? authenticated({ hostData: "ef".repeat(32) }) : authenticated();
+      },
+    });
+    const first = assert.rejects(run(true), /TEE_CPU_POLICY_REJECTED/);
+    await waiting;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const second = run(false);
+    release();
+    await first;
+    assert.equal((await second).host, 1);
+    assert.equal(verified, 2);
+    assert.deepEqual(fetched.sort(), [turinVcekUrl(report), TURIN_CRL_URL].sort(), stage);
+  }
+});
+
+test("later reports in one comparison reuse KDS bytes, never verification results or another comparison's inputs", async () => {
+  const fetched: string[] = [];
+  const fetch = (async (url: RequestInfo | URL) => {
+    fetched.push(String(url));
+    return new Response(Uint8Array.of(1));
+  }) as typeof globalThis.fetch;
+  let verified = 0;
+  const run = (comparison: AbortSignal, report: Uint8Array) => appraiseSnpReport(report, "cd".repeat(32), {
+    comparison, fetch, signal: AbortSignal.timeout(5000), verify: async () => { verified++; return authenticated(); },
+  });
+  const scope = AbortSignal.timeout(5000);
+  const first = syntheticSnpReport(), other = syntheticSnpReport({ chip: [2, 2, 2, 2, 2, 2, 2, 2] });
+  await run(scope, first);
+  await run(scope, first);
+  await run(scope, other);
+  assert.deepEqual(fetched.sort(), [turinVcekUrl(first), turinVcekUrl(other), TURIN_CRL_URL].sort());
+  await run(AbortSignal.timeout(5000), first);
+  assert.equal(fetched.length, 5);
+  assert.equal(verified, 4);
+});
+
 test("a shared VCEK download outlives a cancelled caller, and each caller is cancelled on its own", async () => {
   let vcekRequests = 0;
   const slow = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -106,6 +164,53 @@ test("a shared VCEK download outlives a cancelled caller, and each caller is can
   assert.match(String((cancelled as PromiseRejectedResult).reason), /first caller cancelled/);
   assert.equal(active.status, "fulfilled");
   assert.equal(vcekRequests, 1);
+});
+
+test("AMD collateral persists only on commit, separates chip and TCB, and refreshes without CRL rollback", {
+  skip: typeof process.getuid !== "function" || !isBuiltin(process.versions.bun ? "bun:sqlite" : "node:sqlite"),
+}, async () => {
+  const { amdKds } = await import("../packages/core/src/amd-kds.js");
+  await mkdir(".scratch/work", { recursive: true });
+  const directory = await mkdtemp(".scratch/work/kds-");
+  const start = Math.floor(Date.now() / 1000) * 1000;
+  const cache = (time = start) => amdKds({ directory, now: () => time, signal: AbortSignal.timeout(5000) });
+  const url = turinVcekUrl(syntheticSnpReport());
+  const cert = new Certificate(), tbs = cert.tbsCertificate;
+  tbs.serialNumber = Uint8Array.of(1).buffer;
+  tbs.signature.algorithm = cert.signatureAlgorithm.algorithm = tbs.subjectPublicKeyInfo.algorithm.algorithm = "1.2.3";
+  tbs.validity.notBefore = new Time(new Date(start));
+  tbs.validity.notAfter = new Time(new Date(start + 3600000));
+  const list = new CertificateList();
+  list.signatureAlgorithm.algorithm = list.tbsCertList.signature.algorithm = "1.2.3";
+  list.tbsCertList.thisUpdate = new Time(new Date(start));
+  list.tbsCertList.nextUpdate = new Time(new Date(start + 90000));
+  const load = (key: string, edition = 10, fetched = start) => async () => {
+    list.tbsCertList.crlExtensions = [new Extension({ extnID: "2.5.29.20", extnValue: new OctetString(AsnSerializer.serialize(new CRLNumber(edition))) })];
+    return { url: key, fetched, headers: {}, body: Buffer.from(AsnSerializer.serialize(key === TURIN_CRL_URL ? list : cert)).toString("base64") };
+  };
+  const miss = async (): Promise<never> => { throw Error("cache miss"); };
+  try {
+    const discarded = cache();
+    await discarded.get(url, load(url));
+    await assert.rejects(cache().get(url, miss), /cache miss/);
+    const first = cache();
+    await first.get(url, load(url));
+    await first.get(TURIN_CRL_URL, load(TURIN_CRL_URL));
+    await first.commit();
+    const warm = cache(start + 59000);
+    await warm.get(url, miss);
+    await warm.get(TURIN_CRL_URL, miss);
+    await warm.commit();
+    for (const other of [url.replace("c0ffee", "c0ffef"), url.replace("118", "119")]) {
+      await assert.rejects(cache().get(other, miss), /cache miss/);
+    }
+    const later = start + 60000;
+    await assert.rejects(cache(later).get(TURIN_CRL_URL, load(TURIN_CRL_URL, 9, later)), /TEE_CPU_POLICY_REJECTED/);
+    const refreshed = cache(later);
+    await refreshed.get(TURIN_CRL_URL, load(TURIN_CRL_URL, 11, later));
+    await refreshed.commit();
+    await assert.rejects(cache(start + 90000).get(TURIN_CRL_URL, miss), /cache miss/);
+  } finally { await rm(directory, { recursive: true, force: true }); }
 });
 
 test("the packaged SNP report verifier rejects evidence that does not chain to AMD", async () => {
