@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { isBuiltin } from "node:module";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { AsnSerializer, OctetString } from "@peculiar/asn1-schema";
 import { Certificate, CertificateList, CRLNumber, Extension, Time } from "@peculiar/asn1-x509";
 import { test } from "node:test";
@@ -166,9 +166,7 @@ test("a shared VCEK download outlives a cancelled caller, and each caller is can
   assert.equal(vcekRequests, 1);
 });
 
-test("AMD collateral persists only on commit, separates chip and TCB, and refreshes without CRL rollback", {
-  skip: typeof process.getuid !== "function" || !isBuiltin(process.versions.bun ? "bun:sqlite" : "node:sqlite"),
-}, async () => {
+test("AMD collateral is fresh-only without safe storage; otherwise it persists by chip and TCB with a CRL floor", async () => {
   const { amdKds, appraiseWithKds } = await import("../packages/core/src/amd-kds.js");
   await mkdir(".scratch/work", { recursive: true });
   const directory = await mkdtemp(".scratch/work/kds-");
@@ -198,6 +196,12 @@ test("AMD collateral persists only on commit, separates chip and TCB, and refres
     await first.get(TURIN_CRL_URL, load(TURIN_CRL_URL));
     await first.commit();
     const warm = cache(start + 59000);
+    if (process.platform === "win32" || typeof process.getuid !== "function" || !isBuiltin(process.versions.bun ? "bun:sqlite" : "node:sqlite")) {
+      await assert.rejects(warm.get(url, miss), /cache miss/);
+      await assert.rejects(warm.get(TURIN_CRL_URL, miss), /cache miss/);
+      assert.deepEqual(await readdir(directory), []);
+      return;
+    }
     await warm.get(url, miss);
     await warm.get(TURIN_CRL_URL, miss);
     await warm.commit();
