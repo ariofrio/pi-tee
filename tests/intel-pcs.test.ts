@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, stat, chmod, readdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { AsnSerializer, OctetString } from "@peculiar/asn1-schema";
@@ -9,6 +10,7 @@ import { IntelPcs } from "../packages/core/src/intel-pcs.js";
 import { createNearCpuVerifier } from "../packages/nearai/src/cpu.js";
 import type { VerifiedReport } from "@phala/dcap-qvl";
 
+const diskTest = process.platform !== "win32" && typeof process.getuid === "function" ? test : test.skip;
 const start = Math.floor(Date.now() / 1000) * 1000;
 const hour = 3600000;
 const api = "https://api.trustedservices.intel.com";
@@ -64,7 +66,7 @@ function quote(serial: number) {
   return Buffer.concat([bytes, chain]);
 }
 
-test("NEAR DCAP rechecks every quote and never persists the PCK chain or a rejected refresh", async () => {
+diskTest("NEAR DCAP rechecks every quote and never persists the PCK chain or a rejected refresh", async () => {
   const f = await fixture(), original = globalThis.fetch, previous = process.env.XDG_CACHE_HOME;
   process.env.XDG_CACHE_HOME = f.directory;
   try {
@@ -102,7 +104,39 @@ test("NEAR DCAP rechecks every quote and never persists the PCK chain or a rejec
   }
 });
 
-test("verified PCS inputs persist across appraisals by FMSPC, CA and global resource, never by quote", async () => {
+test("without POSIX ownership NEAR fetches and verifies every time without touching storage", async () => {
+  const f = await fixture(), original = globalThis.fetch, previous = process.env.XDG_CACHE_HOME;
+  const uid = Object.getOwnPropertyDescriptor(process, "getuid");
+  process.env.XDG_CACHE_HOME = f.directory;
+  let requests = 0, verified = 0;
+  try {
+    Object.defineProperty(process, "getuid", { configurable: true, value: undefined });
+    globalThis.fetch = (async input => { requests++; return response(String(input)); }) as typeof fetch;
+    const check = createNearCpuVerifier({
+      onRating: () => {},
+      verify() {
+        if (++verified === 2) throw Error("bad signature");
+        return { status: "UpToDate", advisory_ids: [], report: { asTd10: () => ({
+          teeTcbSvn: new Uint8Array(16), tdAttributes: new Uint8Array(8), reportData: new Uint8Array(64),
+        }) } } as unknown as VerifiedReport;
+      },
+    });
+    await check(quote(1).toString("hex"));
+    await assert.rejects(Promise.resolve(check(quote(2).toString("hex"))), /bad signature/);
+    assert.equal(requests, 8);
+    assert.equal(verified, 2);
+    await assert.rejects(f.cache().get(qe, async () => response(qe, 20, start)));
+    await assert.rejects(f.cache().get(root, async () => new Response(new Uint8Array(1024 * 1024 + 1))));
+    assert.deepEqual(await readdir(f.directory), []);
+  } finally {
+    if (uid) Object.defineProperty(process, "getuid", uid); else Reflect.deleteProperty(process, "getuid");
+    globalThis.fetch = original;
+    if (previous === undefined) delete process.env.XDG_CACHE_HOME; else process.env.XDG_CACHE_HOME = previous;
+    await f.remove();
+  }
+});
+
+diskTest("verified PCS inputs persist across appraisals by FMSPC, CA and global resource, never by quote", async () => {
   const f = await fixture();
   try {
     const calls: string[] = [];
@@ -118,14 +152,16 @@ test("verified PCS inputs persist across appraisals by FMSPC, CA and global reso
     }
     assert.deepEqual(calls, [...urls, tcb.replace("5080", "5081"), pck.replace("platform", "processor")]);
     const files = await readdir(f.directory);
-    assert.equal(files.length, 1);
-    const file = resolve(f.directory, files[0]!);
-    if (process.getuid) assert.equal((await stat(file)).mode & 0o777, 0o600);
-    assert.doesNotMatch(await readFile(file, "utf8"), /do-not-persist/);
+    assert.ok(files.includes("v1.json"));
+    for (const name of files) {
+      const file = resolve(f.directory, name);
+      assert.equal((await stat(file)).mode & 0o777, 0o600);
+      assert.doesNotMatch(await readFile(file, "utf8"), /do-not-persist/);
+    }
   } finally { await f.remove(); }
 });
 
-test("every nextUpdate is exclusive, including both CRLs; expired data never rescues a failed refresh", async () => {
+diskTest("every nextUpdate is exclusive, including both CRLs; expired data never rescues a failed refresh", async () => {
   for (const url of urls) {
     const f = await fixture();
     try {
@@ -144,7 +180,7 @@ test("every nextUpdate is exclusive, including both CRLs; expired data never res
   }
 });
 
-test("unverified downloads do not advance floors; expiry and concurrent writers cannot lower them", async () => {
+diskTest("unverified downloads do not advance floors; expiry and concurrent writers cannot lower them", async () => {
   for (const url of urls) {
     const f = await fixture();
     try {
@@ -160,7 +196,7 @@ test("unverified downloads do not advance floors; expiry and concurrent writers 
   }
 });
 
-test("hourly refresh and commit recheck validity even after successful verification", async () => {
+diskTest("hourly refresh and commit recheck validity even after successful verification", async () => {
   const f = await fixture();
   try {
     const pcs = f.cache();
@@ -175,22 +211,25 @@ test("hourly refresh and commit recheck validity even after successful verificat
   } finally { await f.remove(); }
 });
 
-test("an edited signed body cannot lower its stored edition and a wrong FMSPC cannot fill the cache", async () => {
+diskTest("an edited signed body cannot lower its stored edition and a wrong FMSPC cannot fill the cache", async () => {
   const f = await fixture();
   try {
     await assert.rejects(f.cache().get(tcb, async () => response(tcb.replace("5080", "5081"))));
     const pcs = f.cache();
     await pcs.get(tcb, async () => response(tcb));
     await pcs.commit();
-    const file = resolve(f.directory, (await readdir(f.directory))[0]!);
+    const file = resolve(f.directory, "v1.json");
     const items = JSON.parse(await readFile(file, "utf8"));
     items[0].body = Buffer.from(await response(tcb, 20).arrayBuffer()).toString("base64");
     await writeFile(file, JSON.stringify(items));
-    await assert.rejects(f.cache().get(tcb, async () => response(tcb)));
+    await assert.rejects(f.cache().get(tcb, async () => response(tcb, 20)));
+    const repaired = f.cache();
+    await repaired.get(tcb, async () => response(tcb, 21));
+    await repaired.commit();
   } finally { await f.remove(); }
 });
 
-test("Privatemode's selected TCB edition cannot receive standard bytes or bypass the FMSPC floor", async () => {
+diskTest("standard and selected TCB editions have independent bytes and monotonic floors", async () => {
   const selected = tcb.toLowerCase() + "&tcbEvaluationDataNumber=21";
   const f = await fixture();
   try {
@@ -202,7 +241,17 @@ test("Privatemode's selected TCB edition cannot receive standard bytes or bypass
     await next.get(selected, async () => response(selected, 21));
     await next.commit();
     await f.cache(start + 2).get(selected, async () => assert.fail("miss"));
-    await assert.rejects(f.cache(start + 2).get(tcb, async () => response(tcb, 20)));
+    await f.cache(start + 2).get(tcb, async () => assert.fail("standard 20 should still hit"));
+    const updated = f.cache(start + 2 * hour);
+    await updated.get(tcb, async () => response(tcb, 22));
+    await updated.get(selected, async () => response(selected, 21));
+    await updated.commit();
+    const refresh = f.cache(start + 3 * hour);
+    await assert.rejects(refresh.get(tcb, async () => response(tcb, 21)));
+    await refresh.get(selected, async () => response(selected, 23));
+    await refresh.commit();
+    await assert.rejects(f.cache(start + 4 * hour).get(selected, async () => response(selected, 22)));
+    await f.cache(start + 4 * hour).get(tcb, async () => response(tcb, 22));
   } finally { await f.remove(); }
 });
 
@@ -221,7 +270,91 @@ test("PCS limits request scope and downloaded size; an SDK retry uses the same s
   } finally { await f.remove(); }
 });
 
-test("PCS refuses insecure storage, symlinks and an unreadable high-water mark", async () => {
+diskTest("editing the cached fetch time cannot extend the hourly refresh", async () => {
+  const f = await fixture();
+  try {
+    const pcs = f.cache();
+    await pcs.get(qe, async () => response(qe));
+    await pcs.commit();
+    const file = resolve(f.directory, "v1.json"), entries = JSON.parse(await readFile(file, "utf8"));
+    entries[0].fetched = start + 2 * hour;
+    await writeFile(file, JSON.stringify(entries));
+    await assert.rejects(f.cache(start + 2 * hour).get(qe, async () => { throw Error("offline"); }), /offline/);
+  } finally { await f.remove(); }
+});
+
+diskTest("restoring one file never rolls an authenticated floor back, even after expiry", async () => {
+  for (const name of ["v1.json", "floors.json", "mirror.json"]) {
+    const f = await fixture();
+    try {
+      const first = f.cache(), newer = f.cache(start + hour);
+      await first.get(tcb, async () => response(tcb, 20));
+      await first.commit();
+      const file = resolve(f.directory, name), old = await readFile(file);
+      await newer.get(tcb, async () => response(tcb, 22, start + 2 * hour));
+      await newer.commit();
+      await writeFile(file, old);
+      await assert.rejects(f.cache(start + 3 * hour).get(tcb, async () => response(tcb, 20)));
+      await f.cache(start + 3 * hour).get(tcb, async () => response(tcb, 22));
+    } finally { await f.remove(); }
+  }
+});
+
+diskTest("corrupt high editions trigger fresh verification, never a persistent veto or a cached verdict", async () => {
+  for (const name of ["v1.json", "floors.json", "mirror.json"]) {
+    const f = await fixture();
+    try {
+      const first = f.cache();
+      await first.get(tcb, async () => response(tcb, 21));
+      await first.commit();
+      const file = resolve(f.directory, name);
+      const text = await readFile(file, "utf8");
+      assert.match(text, /"edition":21/);
+      let poisoned = text.replace('"edition":21', '"edition":999999');
+      if (name === "v1.json") {
+        const entries = JSON.parse(poisoned);
+        entries[0].body = Buffer.from(await response(tcb, 999999).arrayBuffer()).toString("base64");
+        poisoned = JSON.stringify(entries);
+      }
+      await writeFile(file, poisoned);
+      await assert.rejects(f.cache().get(tcb, async () => response(tcb, 20)));
+      let calls = 0;
+      const load = async () => { calls++; return response(tcb, 22); };
+      await f.cache().get(tcb, load); // discarded after verifier failure
+      const verified = f.cache();
+      await verified.get(tcb, load);
+      await verified.commit();
+      await f.cache().get(tcb, async () => assert.fail("not repaired"));
+      assert.equal(calls, 2);
+    } finally { await f.remove(); }
+  }
+});
+
+diskTest("an abandoned writing directory cannot block recovery and writers never lose a higher floor", async () => {
+  const f = await fixture();
+  try {
+    await mkdir(resolve(f.directory, "writing"), { mode: 0o700 });
+    const path = resolve(f.directory, "writer.lock");
+    await writeFile(path, "", { mode: 0o600 });
+    const crash = spawnSync("node", ["--input-type=module", "-e", `
+      import { DatabaseSync } from "node:sqlite";
+      const lock = new DatabaseSync(process.argv[1]);
+      lock.exec("BEGIN EXCLUSIVE");
+      process.kill(process.pid, "SIGKILL");
+    `, path], { timeout: 10000 });
+    assert.equal(crash.signal, "SIGKILL", String(crash.stderr));
+    const writers = await Promise.all(Array.from({ length: 8 }, async (_, i) => {
+      const writer = f.cache();
+      await writer.get(tcb, async () => response(tcb, 21 + i));
+      return writer;
+    }));
+    const results = await Promise.allSettled(writers.map(w => w.commit()));
+    assert.equal(results.at(-1)!.status, "fulfilled");
+    await assert.rejects(f.cache(start + hour).get(tcb, async () => response(tcb, 27)));
+  } finally { await f.remove(); }
+});
+
+diskTest("PCS refuses insecure storage and symlinks, but refetches after malformed data", async () => {
   const f = await fixture();
   try {
     const read = () => f.cache().get(qe, async () => response(qe));
@@ -233,9 +366,9 @@ test("PCS refuses insecure storage, symlinks and an unreadable high-water mark",
     const pcs = f.cache();
     await pcs.get(qe, async () => response(qe));
     await pcs.commit();
-    const file = resolve(f.directory, (await readdir(f.directory))[0]!);
+    const file = resolve(f.directory, "v1.json");
     await writeFile(file, "{}");
-    await assert.rejects(read());
+    await read();
     if (process.getuid) {
       await rm(file);
       await symlink("missing", file);
