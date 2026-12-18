@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
@@ -142,8 +143,15 @@ func mergePlatformV2(runtime, classic []byte) (*policy.Artifact, error) {
 	if decodeOne(runtime, &v2) != nil || v2.Format != platformV2 {
 		return nil, reject
 	}
+	// Both documents passed strict decoding above. Preserve integer tokens in
+	// the projection too: float64 would lose bits of uint64 mitigation masks.
+	decode := func(raw []byte, target *map[string]any) error {
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.UseNumber()
+		return decoder.Decode(target)
+	}
 	var expected, actual map[string]any
-	if json.Unmarshal(classic, &expected) != nil || json.Unmarshal(runtime, &actual) != nil || expected == nil || actual == nil {
+	if decode(classic, &expected) != nil || decode(runtime, &actual) != nil || expected == nil || actual == nil {
 		return nil, reject
 	}
 	policies, ok := expected["policies"].(map[string]any)

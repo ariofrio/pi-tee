@@ -94,6 +94,38 @@ func TestPlatformV2RequiresMatchedClassic(t *testing.T) {
 	}
 }
 
+func TestPlatformV2RequiresExactMitigationVectors(t *testing.T) {
+	const name = "amd-genoa-prod"
+	for _, field := range []string{"minimum_launch_mitigation_vector", "minimum_current_mitigation_vector"} {
+		t.Run(field, func(t *testing.T) {
+			a, _ := snpArtifact(t, name, false, false)
+			raw, _ := json.Marshal(a)
+			var doc map[string]any
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatal(err)
+			}
+			snp := doc["policies"].(map[string]any)[name].(map[string]any)["sev_snp"].(map[string]any)
+			// Adjacent integers that would compare equal via float64.
+			const mask uint64 = 1 << 53
+			snp[field] = mask
+			classic, _ := json.Marshal(doc)
+			doc["format"] = platformV2
+			delete(doc, "measurements")
+			delete(snp, "host_data")
+			snp["minimum_abi_version"] = "1.51"
+			runtime, _ := json.Marshal(doc)
+			if _, err := mergePlatformV2(runtime, classic); err != nil {
+				t.Fatalf("matching masks rejected: %v", err)
+			}
+			snp[field] = mask + 1
+			runtime, _ = json.Marshal(doc)
+			if _, err := mergePlatformV2(runtime, classic); err == nil {
+				t.Fatal("accepted classic policy missing a required mitigation bit")
+			}
+		})
+	}
+}
+
 func TestPlatformV2SchemaAndBootConstraints(t *testing.T) {
 	v2Bundle, _ := os.ReadFile("testdata/platform-v0.1.0-v2.bundle.json")
 	classicBundle, _ := os.ReadFile("testdata/platform-v0.1.0-classic.bundle.json")

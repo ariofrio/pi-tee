@@ -137,16 +137,16 @@ func floorTDXArtifact(artifact *policy.Artifact, identity string) (*policy.Artif
 // Bootloader/TEE/FMC floors come from Tinfoil's SDK before v3 delegated them
 // (tinfoil-go 05e8179 verifier/attestation/sev.go); no bulletin since raised them.
 type snpFloor struct {
-	turin bool
-	build int
-	api   [2]int
-	tcb   policy.TCB
+	family string
+	build  int
+	api    [2]int
+	tcb    policy.TCB
 }
 
 var snpFloors = map[[3]byte]snpFloor{
-	{0x19, 0x11, 0x01}: {false, 4, [2]int{1, 58}, policy.TCB{BlSpl: u8(7), TeeSpl: u8(0), SnpSpl: u8(0x1e), UcodeSpl: u8(0x5b)}},
-	{0x19, 0x11, 0x02}: {false, 4, [2]int{1, 58}, policy.TCB{BlSpl: u8(7), TeeSpl: u8(0), SnpSpl: u8(0x1e), UcodeSpl: u8(0x5b)}},
-	{0x1a, 0x02, 0x01}: {true, 10, [2]int{1, 58}, policy.TCB{FmcSpl: u8(1), BlSpl: u8(1), TeeSpl: u8(1), SnpSpl: u8(0x08), UcodeSpl: u8(0x76)}},
+	{0x19, 0x11, 0x01}: {"amd-genoa", 4, [2]int{1, 58}, policy.TCB{BlSpl: u8(7), TeeSpl: u8(0), SnpSpl: u8(0x1e), UcodeSpl: u8(0x5b)}},
+	{0x19, 0x11, 0x02}: {"amd-genoa", 4, [2]int{1, 58}, policy.TCB{BlSpl: u8(7), TeeSpl: u8(0), SnpSpl: u8(0x1e), UcodeSpl: u8(0x5b)}},
+	{0x1a, 0x02, 0x01}: {"amd-turin", 10, [2]int{1, 58}, policy.TCB{FmcSpl: u8(1), BlSpl: u8(1), TeeSpl: u8(1), SnpSpl: u8(0x08), UcodeSpl: u8(0x76)}},
 }
 
 func u8(value uint8) *uint8 { return &value }
@@ -173,9 +173,9 @@ func productionPolicy(name string) bool { return strings.HasSuffix(name, "-prod"
 // Compare the publisher policies in the same parsed artifact, before local
 // floors could hide a weaker constraint. Never substitute prod for dev:
 // the quote must match the selected policy, including its exact SMT bit.
-func routerDevelopmentPolicy(artifact *policy.Artifact, name string) bool {
-	family, ok := strings.CutSuffix(name, "-dev")
-	if !ok || family == "" {
+func routerDevelopmentPolicy(artifact *policy.Artifact, name, family string) bool {
+	// The authenticated CPUID selects both canonical names, not a publisher-supplied alias.
+	if family == "" || name != family+"-dev" {
 		return false
 	}
 	dev, prod := artifact.Policies[name].SEVSNP, artifact.Policies[family+"-prod"].SEVSNP
@@ -262,8 +262,11 @@ func snpArtifactPolicy(artifact *policy.Artifact, identity string, cpu [3]byte, 
 		return nil, err
 	}
 	snp := selected.SEVSNP
-	if !(productionPolicy(name) || (router && routerDevelopmentPolicy(copy, name))) || snp == nil || snp.GuestPolicy.Debug || snp.GuestPolicy.MigrateMA || snp.PermitProvisionalFirmware || snp.VMPL == nil || *snp.VMPL != 0 ||
-		snp.MinimumBuild == nil || (snp.MinimumTCB.FmcSpl != nil) != floor.turin || (snp.MinimumLaunchTCB.FmcSpl != nil) != floor.turin {
+	if !productionPolicy(name) && !(router && routerDevelopmentPolicy(copy, name, floor.family)) {
+		return nil, reject
+	}
+	if snp == nil || snp.GuestPolicy.Debug || snp.GuestPolicy.MigrateMA || snp.PermitProvisionalFirmware || snp.VMPL == nil || *snp.VMPL != 0 ||
+		snp.MinimumBuild == nil || (snp.MinimumTCB.FmcSpl != nil) != (floor.tcb.FmcSpl != nil) || (snp.MinimumLaunchTCB.FmcSpl != nil) != (floor.tcb.FmcSpl != nil) {
 		return nil, reject
 	}
 	version, ok := versionParts(snp.MinimumAPIVersion)

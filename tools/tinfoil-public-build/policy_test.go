@@ -224,6 +224,7 @@ func TestRouterDevelopmentPolicy(t *testing.T) {
 		cpu    [3]byte
 	}{
 		{"amd-genoa", false, [3]byte{0x19, 0x11, 0x01}},
+		{"amd-genoa", false, [3]byte{0x19, 0x11, 0x02}},
 		{"amd-turin", true, [3]byte{0x1a, 0x02, 0x01}},
 	} {
 		devName, prodName := tc.family+"-dev", tc.family+"-prod"
@@ -298,13 +299,34 @@ func TestRouterDevelopmentPolicy(t *testing.T) {
 }
 
 func TestRouterRequiresSameFamilyProductionPolicy(t *testing.T) {
-	for _, pair := range [][2]string{{"amd-genoa-dev", "amd-turin-prod"}, {"amd-genoa-test", "amd-genoa-prod"}, {"-dev", "-prod"}, {"amd-genoa-dev", ""}} {
-		a, id := snpArtifact(t, pair[0], false, false)
-		if pair[1] != "" {
-			a.Policies[pair[1]] = a.Policies[pair[0]]
-		}
-		if _, err := floorSNPArtifact(a, id, [3]byte{0x19, 0x11, 0x01}, true); err == nil {
-			t.Errorf("accepted %q with %q", pair[0], pair[1])
+	for _, tc := range []struct {
+		cpu           [3]byte
+		turin         bool
+		family, alias string
+	}{
+		{[3]byte{0x19, 0x11, 1}, false, "amd-genoa", "amd-genoa-alt"},
+		{[3]byte{0x19, 0x11, 2}, false, "amd-genoa", "amd-turin"},
+		{[3]byte{0x1a, 0x02, 1}, true, "amd-turin", "amd-genoa"},
+	} {
+		for _, pair := range [][2]string{
+			{tc.family + "-dev", ""}, {tc.family + "-dev", tc.alias + "-prod"},
+			{tc.family + "-test", tc.family + "-prod"}, {"-dev", "-prod"},
+			{tc.alias + "-dev", tc.alias + "-prod"}, {"unrelated-dev", "unrelated-prod"},
+		} {
+			a, id := snpArtifact(t, pair[0], tc.turin, true)
+			if pair[1] != "" {
+				a.Policies[pair[1]] = a.Policies[pair[0]]
+			}
+			// A weaker matching alias pair must not bypass the real CPU family's policy.
+			if pair[0] != tc.family+"-dev" {
+				prod, _ := snpArtifact(t, tc.family+"-prod", tc.turin, false)
+				a.Policies[tc.family+"-prod"] = prod.Policies[tc.family+"-prod"]
+			}
+			for _, floors := range []bool{true, false} {
+				if _, err := snpArtifactPolicy(a, id, tc.cpu, floors, true); err == nil {
+					t.Errorf("%s accepted %q with %q (local floors: %v)", tc.family, pair[0], pair[1], floors)
+				}
+			}
 		}
 	}
 }
