@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, rm, rmdir, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { isBuiltin } from "node:module";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -40,7 +41,8 @@ export function assertPublished(info: any, signed: Signed, digest: string) {
 }
 
 export function defaultDirectory() {
-  if (process.platform === "win32" || typeof process.getuid !== "function") return undefined;
+  if (process.platform === "win32" || typeof process.getuid !== "function" ||
+      !isBuiltin(process.versions.bun ? "bun:sqlite" : "node:sqlite")) return undefined;
   const xdg = process.env.XDG_CACHE_HOME;
   return join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache"), "pi-tee", "privatemode-releases");
 }
@@ -59,9 +61,33 @@ async function cached(path: string) {
   } finally { await file.close(); }
 }
 
+// Like the Intel PCS cache, use an empty SQLite file for a process-released
+// lock. Unlike a PCS commit, a competing discovery must not wait or retry.
+// Keep the cooldown in a separate file so it survives transaction rollback.
+async function lockDiscovery(dir: string) {
+  const path = join(dir, "discovery.sqlite");
+  await writeFile(path, "", { flag: "wx", mode: 0o600 }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "EEXIST") throw error;
+  });
+  const info = await lstat(path);
+  if (!info.isFile() || info.nlink !== 1 || info.size !== 0 || info.uid !== process.getuid!() ||
+      (info.mode & 0o077)) throw new TeeError(rejected);
+  const Database: typeof import("node:sqlite").DatabaseSync = process.versions.bun
+    ? (await import("bun:sqlite" as string)).Database : (await import("node:sqlite")).DatabaseSync;
+  const db = new Database(path);
+  try {
+    db.exec("PRAGMA busy_timeout=0");
+    db.exec("BEGIN EXCLUSIVE");
+    return db;
+  } catch {
+    db.close();
+    throw new TeeError(unavailable);
+  }
+}
+
 // At most two anonymous API calls per cold discovery. Share a two-minute
 // cooldown across Pi processes, even on a 404 during rollout. No retries.
-// On platforms without POSIX ownership checks, keep evidence in memory only.
+// Without POSIX ownership checks or built-in SQLite, keep evidence in memory only.
 let memory: { digest: string; bundle: unknown; release: unknown } | undefined;
 let nextDiscovery = 0;
 async function reserve(dir: string | undefined) {
@@ -88,7 +114,7 @@ export async function verifyManifestRelease(
   directory = injectedFetch ? undefined : defaultDirectory(),
 ): Promise<string> {
   const persistent = !injectedFetch || !!directory;
-  let lock: string | undefined;
+  let lock: Awaited<ReturnType<typeof lockDiscovery>> | undefined;
   const url = (tag: string) => `https://github.com/${repo}/releases/tag/${tag}`;
   async function get(path: string) {
     const fetch: typeof globalThis.fetch = async (input, init) => {
@@ -146,11 +172,7 @@ export async function verifyManifestRelease(
     }
     // Serialize the expired-marker check, renewal and any later rate-limit
     // reset across processes. A competing miss fails closed; hits never lock.
-    if (directory) {
-      const path = join(directory, "discovery.lock");
-      await mkdir(path, { mode: 0o700 }).catch(() => { throw new TeeError(unavailable); });
-      lock = path;
-    }
+    if (directory) lock = await lockDiscovery(directory);
     if (persistent) await reserve(directory);
     const page = await get(`/attestations/sha256:${digest}?predicate_type=release&per_page=100`);
     if (!Array.isArray(page?.attestations) || page.attestations.length > 100) throw new TeeError(rejected);
@@ -178,6 +200,6 @@ export async function verifyManifestRelease(
     signal.throwIfAborted();
     throw error instanceof TeeError ? error : new TeeError(rejected);
   } finally {
-    if (lock) await rmdir(lock).catch(() => { throw new TeeError(unavailable); });
+    lock?.close();
   }
 }

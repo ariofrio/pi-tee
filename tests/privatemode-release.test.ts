@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
+import { isBuiltin } from "node:module";
 import { mkdtemp, rm, writeFile, chmod, symlink, mkdir, stat, utimes } from "node:fs/promises";
 import { resolve } from "node:path";
 import { normalizeContext } from "@earendil-works/pi-ai/compat";
@@ -97,8 +99,9 @@ test("public metadata must match the signed immutable release and asset", () => 
     assert.throws(() => assertPublished({ ...info, ...delta }, signed, MANIFEST_SHA256), /TEE_MANIFEST_RELEASE_REJECTED/);
 });
 
-test("disk caching requires POSIX owner and permission checks", () => {
-  assert.equal(defaultDirectory() === undefined, process.platform === "win32" || typeof process.getuid !== "function");
+test("disk caching requires POSIX ownership and a process-released SQLite lock", () => {
+  assert.equal(defaultDirectory() === undefined, process.platform === "win32" || typeof process.getuid !== "function" ||
+    !isBuiltin(process.versions.bun ? "bun:sqlite" : "node:sqlite"));
 });
 
 // Bun's node:test compatibility layer ignores the skip option on Windows.
@@ -130,6 +133,30 @@ diskTest("empty discoveries fail closed and repeated cold lookups share a disk c
     assert.equal(calls, 1);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+diskTest("a killed discovery releases its lock but preserves the cooldown", { timeout: 60000 }, async () => {
+  await mkdir(".scratch/work", { recursive: true });
+  const dir = await mkdtemp(resolve(".scratch/work/release-"));
+  try {
+    const args = process.versions.bun ? [] : ["--import", "tsx", "--input-type=module"];
+    const child = spawnSync(process.execPath, [...args, "-e", `
+      import { verifyManifestRelease } from "./packages/privatemode/src/release.ts";
+      await verifyManifestRelease("a".repeat(64), AbortSignal.timeout(30000), async () => {
+        process.kill(process.pid, "SIGKILL");
+        return new Promise(() => {});
+      }, ${JSON.stringify(dir)});
+    `], { timeout: 30000 });
+    assert.equal(child.signal, "SIGKILL", String(child.stderr));
+    let calls = 0;
+    const fetch = async () => { calls++; return Response.json({ attestations: [] }); };
+    const lookup = () => verifyManifestRelease(MANIFEST_SHA256, signal(), fetch, dir);
+    await assert.rejects(lookup(), /TEE_MANIFEST_RELEASE_UNAVAILABLE/);
+    assert.equal(calls, 0, "the killed holder already consumed the reservation");
+    await utimes(resolve(dir, "discovery"), new Date(1), new Date(1));
+    await assert.rejects(lookup(), /TEE_MANIFEST_RELEASE_UNAVAILABLE/);
+    assert.equal(calls, 1, "expiry allows another process to discover without manual cleanup");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 diskTest("an expired reservation cannot be renewed during an in-flight quota reset", async () => {
   await mkdir(".scratch/work", { recursive: true });
   const dir = await mkdtemp(resolve(".scratch/work/release-"));
