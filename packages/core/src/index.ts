@@ -19,3 +19,5 @@ export * from "./nras.js";
 export * from "./status.js";
 
 export * from "./cpu-floors.js";
+export * from "./snp-report.js";
+export { SNP_ARTIFACTS } from "./snp-artifacts.js";
