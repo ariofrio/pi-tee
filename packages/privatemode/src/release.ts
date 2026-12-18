@@ -39,7 +39,8 @@ export function assertPublished(info: any, signed: Signed, digest: string) {
       assets[0].digest !== "sha256:" + digest) throw new TeeError(rejected);
 }
 
-function defaultDirectory() {
+export function defaultDirectory() {
+  if (process.platform === "win32" || typeof process.getuid !== "function") return undefined;
   const xdg = process.env.XDG_CACHE_HOME;
   return join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache"), "pi-tee", "privatemode-releases");
 }
@@ -82,7 +83,7 @@ async function reserve(dir: string | undefined) {
 
 export async function verifyManifestRelease(
   digest: string, signal: AbortSignal, injectedFetch?: typeof globalThis.fetch,
-  directory = injectedFetch || typeof process.getuid !== "function" ? undefined : defaultDirectory(),
+  directory = injectedFetch ? undefined : defaultDirectory(),
 ): Promise<string> {
   const persistent = !injectedFetch || !!directory;
   const url = (tag: string) => `https://github.com/${repo}/releases/tag/${tag}`;

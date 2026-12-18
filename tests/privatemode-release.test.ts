@@ -7,7 +7,7 @@ import { formatProviderReport } from "../packages/core/src/status.js";
 import { createPrivatemodeProvider } from "../packages/privatemode/src/index.js";
 import { MANIFEST_CDN_URL, MANIFEST_SHA256, shippedManifestPolicy, manifestPolicyFromEnvironment } from "../packages/privatemode/src/manifest.js";
 import { checkManifestSchema } from "../packages/privatemode/src/manifest-schema.js";
-import { assertPublished, verifyManifestRelease } from "../packages/privatemode/src/release.js";
+import { assertPublished, defaultDirectory, verifyManifestRelease } from "../packages/privatemode/src/release.js";
 
 const signal = () => AbortSignal.timeout(30000);
 const lookup = `https://api.github.com/repos/edgelesssys/privatemode-public/attestations/sha256:${MANIFEST_SHA256}?predicate_type=release&per_page=100`;
@@ -64,7 +64,13 @@ test("public metadata must match the signed immutable release and asset", () => 
     assert.throws(() => assertPublished({ ...info, ...delta }, signed, MANIFEST_SHA256), /TEE_MANIFEST_RELEASE_REJECTED/);
 });
 
-test("a poisoned digest cache cannot authorize a manifest, including by symlink", { skip: process.platform === "win32", timeout: 60000 }, async () => {
+test("disk caching requires POSIX owner and permission checks", () => {
+  assert.equal(defaultDirectory() === undefined, process.platform === "win32" || typeof process.getuid !== "function");
+});
+
+// Bun's node:test compatibility layer ignores the skip option on Windows.
+const diskTest = defaultDirectory() ? test : test.skip;
+diskTest("a poisoned digest cache cannot authorize a manifest, including by symlink", { timeout: 60000 }, async () => {
   await mkdir(".scratch/work", { recursive: true });
   const dir = await mkdtemp(resolve(".scratch/work/release-"));
   const file = resolve(dir, MANIFEST_SHA256);
@@ -80,7 +86,7 @@ test("a poisoned digest cache cannot authorize a manifest, including by symlink"
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-test("empty discoveries fail closed and repeated cold lookups share a disk cooldown", { skip: process.platform === "win32" }, async () => {
+diskTest("empty discoveries fail closed and repeated cold lookups share a disk cooldown", async () => {
   await mkdir(".scratch/work", { recursive: true });
   const dir = await mkdtemp(resolve(".scratch/work/release-"));
   let calls = 0;
@@ -91,7 +97,7 @@ test("empty discoveries fail closed and repeated cold lookups share a disk coold
     assert.equal(calls, 1);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
-test("an exhausted GitHub quota defers discovery until reset", { skip: process.platform === "win32" }, async () => {
+diskTest("an exhausted GitHub quota defers discovery until reset", async () => {
   await mkdir(".scratch/work", { recursive: true });
   const dir = await mkdtemp(resolve(".scratch/work/release-"));
   const reset = Math.floor(Date.now() / 1000) + 1200;
