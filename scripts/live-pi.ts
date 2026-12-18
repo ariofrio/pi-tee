@@ -13,7 +13,8 @@ const publicProduction = process.argv.includes("--public-builds");
 const gateway = process.argv.includes("--gateway");
 const direct = process.argv.includes("--direct");
 assert.ok(!direct || provider === "nearai", "Direct qualification requires nearai.");
-assert.ok(!gateway || (provider === "tinfoil" && publicProduction), "Gateway qualification requires Tinfoil --public-builds.");
+assert.ok(!gateway || (provider === "nearai" && !direct) || (provider === "tinfoil" && publicProduction), "Gateway qualification requires NEAR without --direct or Tinfoil --public-builds.");
+const nearRoute = direct ? "near-direct" : gateway && provider === "nearai" ? "near-gateway" : undefined;
 assert.ok(!publicProduction || (provider === "tinfoil" && !publicCandidate), "Select the production Tinfoil public policy separately from candidate registration.");
 const testPolicy = process.env.PI_TEE_POLICY ?? (publicCandidate || publicProduction ? "public-builds,egress=metadata" : "trust-provider-and-host");
 const cancelStreaming = process.argv.includes("--cancel-stream");
@@ -31,11 +32,11 @@ const scratch = await mkdtemp(resolve(".scratch/work/pi-live-"));
 const cwd = join(scratch, "project");
 const agentDir = join(scratch, "agent");
 const entry = direct ? join(scratch, "direct.ts") : gateway ? join(scratch, "gateway.ts") : publicCandidate ? join(scratch, "public-candidate.ts") : resolve("packages", provider, "dist/extension.js");
-if (direct) await writeFile(entry, `
+if (nearRoute) await writeFile(entry, `
 import { writeSync } from "node:fs";
 import { createNearProvider } from ${JSON.stringify(resolve("packages/nearai/dist/index.js"))};
 export default async function(pi) {
-  const integration = createNearProvider({route:"direct"});
+  const integration = createNearProvider(${direct ? '{route:"direct"}' : ""});
   await integration.initializeCatalog();
   pi.registerProvider(integration.provider);
   pi.on("message_end", async event => {
@@ -48,7 +49,7 @@ export default async function(pi) {
   });
 }
 `);
-if (gateway) await writeFile(entry, `
+if (gateway && provider === "tinfoil") await writeFile(entry, `
 import { writeSync } from "node:fs";
 import { createTinfoilProvider } from ${JSON.stringify(resolve("packages/tinfoil/dist/index.js"))};
 export default async function(pi) {
@@ -140,7 +141,7 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   let headersSeen = false;
   let streamSeen = false;
   let gatewayVerified = false;
-  let directReport: Event | undefined;
+  const nearReports: Event[] = [];
   let forceTimer: ReturnType<typeof setTimeout> | undefined;
   const terminate = () => {
     child.kill("SIGTERM");
@@ -185,7 +186,7 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
       let event: Event;
       try { event = JSON.parse(line); } catch { continue; }
       if (event.type === "live_route_report") {
-        if (event.route === "near-direct") directReport = event;
+        if (nearRoute) nearReports.push(event);
         gatewayVerified = event.route === "tinfoil-gateway" && event.code === 1 && event.host === 1 && event.gpu === 1 && event.egress === 2 && event.gatewayDisclosed === true;
       }
       if (event.type === "live_response_headers" && event.status === 200) {
@@ -205,10 +206,13 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   assert.equal(exitCode, 0, "Pi CLI did not exit cleanly.");
   const assistants = events.filter(e => e.type === "message_end" && e.message?.role === "assistant").map(e => e.message);
   assert.ok(assistants.length > 0, "Pi produced no completed assistant message.");
-  if (gateway) assert.equal(gatewayVerified, true, "Gateway dispatch did not report A1/H1/G1/X2 and its credential boundary.");
-  if (direct) {
-    assert.ok(directReport?.code === 3 && [1, 2].includes(directReport?.host) && directReport?.gpu === 3 && directReport?.egress === 3, "Direct dispatch did not report A3/H1-or-H2/G3/X3.");
-    console.log(`PASS: near-direct A3 H${directReport.host} G3 X3; ${directReport.hardware.map((line: string) => line.replace(/\.$/, "")).join(", ")}.`);
+  if (gateway && provider === "tinfoil") assert.equal(gatewayVerified, true, "Gateway dispatch did not report A1/H1/G1/X2 and its credential boundary.");
+  if (nearRoute) {
+    assert.equal(nearReports.length, assistants.length, "Missing NEAR route report.");
+    for (const report of nearReports) {
+      assert.ok(report.route === nearRoute && report.code === 3 && [1, 2].includes(report.host) && report.gpu === 3 && report.egress === 3, `Expected ${nearRoute} A3/H1-or-H2/G3/X3.`);
+      console.log(`PASS: ${nearRoute} A3 H${report.host} G3 X3; ${report.hardware.map((line: string) => line.replace(/\.$/, "")).join(", ")}.`);
+    }
   }
   return { events, assistants, headersSeen, streamSeen };
 }

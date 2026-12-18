@@ -62,7 +62,8 @@ function directFailureReason(error: unknown, timedOut: boolean): string {
 
 export function createNearProvider(options: {
   policy?: PolicyMode;
-  route?: "gateway" | "direct";
+  /** Gateway only by default. Opt in to comparing deprecated Direct, or pin it for qualification. */
+  route?: "gateway" | "with-direct" | "direct";
   modelVisibility?: ModelVisibility;
   catalogFetch?: typeof globalThis.fetch;
   directSeams?: (target: NearDirectTarget) => Parameters<typeof openDirectNearTransport>[3];
@@ -72,8 +73,11 @@ export function createNearProvider(options: {
   for (const variable of ["PI_NEARAI_POLICY", "PI_NEARAI_ROUTE"]) {
     if (process.env[variable] !== undefined) throw new TeeError("TEE_POLICY_INVALID", `${variable} was removed; use PI_TEE_POLICY. Routes are selected by verified levels.`);
   }
-  const route = options.route;
-  if (route && route !== "gateway" && route !== "direct") throw new TeeError("TEE_ROUTE_INVALID");
+  const route = options.route ?? "gateway";
+  if (route !== "gateway" && route !== "with-direct" && route !== "direct") throw new TeeError("TEE_ROUTE_INVALID");
+  const routing = route === "gateway" ? "Gateway only; Direct discovery is disabled."
+    : route === "direct" ? "Direct only; no gateway fallback."
+    : "If Direct is unavailable, the gateway must independently meet the same policy.";
   const policy = options.policy ?? resolvePolicy(process.env.PI_TEE_POLICY);
   const potential = { provider: "NEAR", cpuVerified: true, code: 3 as const, host: 1 as const, gpu: 3 as const, egress: 3 as const, observed: [] };
   const directModelIds: string[] = [];
@@ -90,11 +94,12 @@ export function createNearProvider(options: {
         discoveryNotes = [`Direct discovery: ${directEndpoints.size} catalog/registry candidates; levels are unestablished until per-request appraisal.`];
       } catch {
         directEndpoints = new Map();
-        discoveryNotes = ["Direct discovery unavailable or incomplete; no direct candidates offered. Gateway eligibility is unchanged."];
+        discoveryNotes = ["Direct discovery unavailable or incomplete; no direct candidates offered."];
       }
       directModelIds.splice(0, directModelIds.length, ...directEndpoints.keys());
       return models;
-    }, requireDeclaredTee: true, catalogFetch: options.catalogFetch, assumptions: NEAR_ASSUMPTIONS,
+    }, requireDeclaredTee: true, catalogFetch: options.catalogFetch,
+    assumptions: [`NEAR Direct is deprecated (support ends 2026-12-18). ${routing}`, ...NEAR_ASSUMPTIONS],
     openSdkTransport: options.openSdkTransport ?? (async () => { throw new TeeError("TEE_POLICY_ROUTE_REJECTED"); }),
     routes: [
       ...(route === "gateway" ? [] : [{ id: "near-direct", potential: { ...potential, route: "near-direct" }, modelIds: directModelIds, available: () => true,

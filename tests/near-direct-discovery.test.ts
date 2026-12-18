@@ -20,6 +20,65 @@ function discovery(models = [raw(glm), raw(qwen)], endpoints = [
   };
 }
 
+test("NEAR defaults to gateway without probing deprecated Direct, even for a registry match", async () => {
+  const urls: string[] = [], base = discovery([raw(glm)]);
+  const integration = createNearProvider({ policy: "trust-provider-and-host,host=current",
+    catalogFetch: async (input, init) => { urls.push(String(input)); return base(input, init); },
+    openSdkTransport: async () => { throw new TeeError("TEE_ATTESTATION_REJECTED"); },
+    directSeams: () => { throw Error("unexpected Direct appraisal"); },
+  });
+  await integration.initializeCatalog();
+  assert.deepEqual(urls, ["https://cloud-api.near.ai/v1/models", `https://cloud-api.near.ai/v1/model/${encodeURIComponent(glm)}`]);
+  const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key" }).result();
+  assert.equal(result.errorMessage, "TEE_POLICY_ROUTE_REJECTED");
+  assert.deepEqual(integration.getReport().routeDecisions?.map(r => r.route), ["near-gateway"]);
+  assert.match(formatProviderReport(integration.getReport()), /Direct.*deprecated.*gateway only/i);
+});
+
+test("opt-in Direct retirement leaves only an independently qualifying gateway, with no replay", async () => {
+  const model = "synthetic/model", domain = "retired.completions.near.ai";
+  const base = discovery([raw(model)], [{ domain, models: [model] }]);
+  for (const failure of ["registry", "empty", "host"] as const) for (const host of [1, 2] as const) {
+    const sends: Request[] = [];
+    let probes = 0;
+    const integration = createNearProvider({ route: "with-direct", policy: "trust-provider-and-host,host=current",
+      catalogFetch: async (input, init) => {
+        if (String(input).endsWith("/endpoints")) {
+          if (failure === "registry") return new Response(null, { status: 410 });
+          if (failure === "empty") return Response.json({ endpoints: [] });
+        }
+        return base(input, init);
+      },
+      directSeams: () => ({ channel: {
+        request: async () => { probes++; throw new TeeError("TEE_CONNECTION_FAILED"); },
+        fetch: async input => { sends.push(new Request(input)); throw Error(); },
+        approve() { assert.fail("No approval on failure"); }, close() {},
+      } }),
+      openSdkTransport: async () => ({
+        security: { route: "near-gateway", provider: "NEAR", cpuVerified: true, code: 3, host, gpu: 3, egress: 3, observed: [] },
+        fetch: async (input, init) => {
+          sends.push(new Request(input, init));
+          return new Response(null, { status: 503 });
+        },
+      }),
+    });
+    await integration.initializeCatalog();
+    const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key" }).result();
+    assert.equal(probes, failure === "host" ? 1 : 0);
+    assert.deepEqual(sends.map(r => r.url), host === 1 ? ["https://cloud-api.near.ai/v1/chat/completions"] : []);
+    if (host === 1) assert.match(await sends[0]!.text(), /synthetic prompt/);
+    const report = integration.getReport(), status = formatProviderReport(report);
+    assert.match(status, failure === "host" ? /retired\.completions\.near\.ai.*skipped.*unreachable/ :
+      failure === "registry" ? /Direct discovery unavailable/ : /Direct discovery: 0/);
+    assert.match(status, /Direct.*deprecated/i);
+    assert.equal(report.routeDecisions?.find(r => r.picked)?.route, host === 1 ? "near-gateway" : undefined);
+    if (host === 2) {
+      assert.equal(result.errorMessage, "TEE_POLICY_ROUTE_REJECTED");
+      assert.match(status, /host level 2 exceeds host=current/);
+    }
+  }
+});
+
 test("NEAR direct offers catalog tool models with registry endpoints, excluding orphan and no-tool entries", async () => {
   const noTools = "Qwen/Qwen3-VL-30B-A3B-Instruct";
   const integration = createNearProvider({ route: "direct", policy: "trust-provider-and-host", catalogFetch: discovery(
@@ -161,7 +220,7 @@ test("direct availability does not authorize the gateway or survive offline snap
   };
   let gatewayOpened = 0;
   const seam = await evidenceSeams(1);
-  const online = createNearProvider({ policy: "trust-provider-and-host", catalogFetch, ...seam,
+  const online = createNearProvider({ route: "with-direct", policy: "trust-provider-and-host", catalogFetch, ...seam,
     openSdkTransport: async () => { gatewayOpened++; throw Error("unsupported gateway protocol"); },
   });
   await online.initializeCatalog();
@@ -177,7 +236,7 @@ test("direct availability does not authorize the gateway or survive offline snap
     publish: async publication => { if (publication.persist) stored = publication.persist; publication.update?.(); return true; },
   });
   assert.equal(stored.models[0].sdkTransportAvailable, false);
-  for (const route of [undefined, "direct", "gateway"] as const) {
+  for (const route of [undefined, "direct", "gateway", "with-direct"] as const) {
     const offline = createNearProvider({ route, policy: "trust-provider-and-host", catalogFetch: async () => { throw Error("offline"); } });
     await offline.provider.refreshModels!({ allowNetwork: false, signal: new AbortController().signal, stored,
       publish: async publication => { publication.update?.(); return true; },
