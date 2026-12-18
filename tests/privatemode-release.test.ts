@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdtemp, rm, writeFile, chmod, symlink, mkdir, stat } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, chmod, symlink, mkdir, stat, utimes } from "node:fs/promises";
 import { resolve } from "node:path";
 import { normalizeContext } from "@earendil-works/pi-ai/compat";
 import { formatProviderReport } from "../packages/core/src/status.js";
@@ -33,14 +33,47 @@ test("default admission fails before credentials when the CDN leads the immutabl
   const report = formatProviderReport(adapter.getReport());
   assert.match(report, /TEE_MANIFEST_RELEASE_UNAVAILABLE/);
   assert.match(report, /no public transparency log/);
+  assert.match(report, /prior anonymous visibility relies on trusted local cache state/);
   assert.doesNotMatch(report, /synthetic secret|fixture-key|synthetic prompt/);
 });
 
+test("logged-cdn journals once after validation, never on schema rejection", { timeout: 60000 }, async () => {
+  const previous = process.env.PI_PRIVATEMODE_MANIFEST_MODE;
+  process.env.PI_PRIVATEMODE_MANIFEST_MODE = "logged-cdn";
+  const events: string[] = [];
+  let valid = false;
+  try {
+    const adapter = createPrivatemodeProvider({
+      policy: "trust-provider-and-host,code=fixed-private",
+      recordAdmission: async manifest => { events.push(manifest.sha256); },
+      networkFetch: async url => {
+        if (String(url) === MANIFEST_CDN_URL) {
+          events.push("cdn");
+          return valid ? new Response(Buffer.from((await shippedManifestPolicy.admit(signal())).bytes)) : Response.json({ Policies: {} });
+        }
+        events.push("bootstrap");
+        return new Response(null, { status: 503 });
+      },
+    });
+    await adapter.initializeCatalog();
+    const request = () => adapter.provider.streamSimple(adapter.provider.getModels()[0]!,
+      normalizeContext({ messages: [{ role: "user", content: "fixture", timestamp: 1 }] }), { apiKey: "fixture-key" }).result();
+    await request();
+    assert.match(adapter.getReport().routeDecisions![0]!.reason, /TEE_MANIFEST_SCHEMA_REJECTED/);
+    assert.deepEqual(events, ["cdn"]);
+    valid = true;
+    await request();
+    assert.deepEqual(events, ["cdn", "cdn", MANIFEST_SHA256, "bootstrap"]);
+  } finally {
+    if (previous === undefined) delete process.env.PI_PRIVATEMODE_MANIFEST_MODE;
+    else process.env.PI_PRIVATEMODE_MANIFEST_MODE = previous;
+  }
+});
+
 test("explicit manifest modes and legacy local pins do not silently switch authorities", () => {
-  const record = async () => {};
-  assert.equal(manifestPolicyFromEnvironment(record, undefined, { PI_PRIVATEMODE_MANIFEST_MODE: "hard-pin" }), shippedManifestPolicy);
-  assert.throws(() => manifestPolicyFromEnvironment(record, undefined, { PI_PRIVATEMODE_MANIFEST_MODE: "release-attested", PI_PRIVATEMODE_MANIFEST_PATH: "pin" }), /TEE_WORKLOAD_PIN_REJECTED/);
-  assert.throws(() => manifestPolicyFromEnvironment(record, undefined, { PI_PRIVATEMODE_MANIFEST_MODE: "other" }), /TEE_WORKLOAD_PIN_REJECTED/);
+  assert.equal(manifestPolicyFromEnvironment(undefined, { PI_PRIVATEMODE_MANIFEST_MODE: "hard-pin" }), shippedManifestPolicy);
+  assert.throws(() => manifestPolicyFromEnvironment(undefined, { PI_PRIVATEMODE_MANIFEST_MODE: "release-attested", PI_PRIVATEMODE_MANIFEST_PATH: "pin" }), /TEE_WORKLOAD_PIN_REJECTED/);
+  assert.throws(() => manifestPolicyFromEnvironment(undefined, { PI_PRIVATEMODE_MANIFEST_MODE: "other" }), /TEE_WORKLOAD_PIN_REJECTED/);
 });
 
 test("SDK 1.58 manifest guard rejects unknown, aliased, duplicate, missing or retyped fields", async () => {
@@ -97,6 +130,34 @@ diskTest("empty discoveries fail closed and repeated cold lookups share a disk c
     assert.equal(calls, 1);
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+diskTest("an expired reservation cannot be renewed during an in-flight quota reset", async () => {
+  await mkdir(".scratch/work", { recursive: true });
+  const dir = await mkdtemp(resolve(".scratch/work/release-"));
+  const path = resolve(dir, "discovery");
+  const expire = () => utimes(path, new Date(1000), new Date(1000));
+  const reset = Math.floor(Date.now() / 1000) + 1200;
+  let calls = 0;
+  const fetch = async () => {
+    calls++;
+    if (calls === 1) {
+      // Simulate a slow response spanning the cooldown without sleeping.
+      await expire();
+      await Promise.allSettled(Array.from({ length: 16 }, () => verifyManifestRelease(MANIFEST_SHA256, signal(), fetch, dir)));
+    }
+    return new Response(null, { status: 429, headers: { "x-ratelimit-reset": String(reset) } });
+  };
+  try {
+    await writeFile(path, "", { mode: 0o600 });
+    await expire();
+    await assert.rejects(verifyManifestRelease(MANIFEST_SHA256, signal(), fetch, dir), /TEE_MANIFEST_RELEASE_UNAVAILABLE/);
+    assert.equal(calls, 1);
+    assert.ok((await stat(path)).mtimeMs >= (reset - 121) * 1000);
+    await expire();
+    await Promise.allSettled(Array.from({ length: 16 }, () => verifyManifestRelease(MANIFEST_SHA256, signal(), fetch, dir)));
+    assert.equal(calls, 2, "release the lock after failure and allow one renewal");
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 diskTest("an exhausted GitHub quota defers discovery until reset", async () => {
   await mkdir(".scratch/work", { recursive: true });
   const dir = await mkdtemp(resolve(".scratch/work/release-"));

@@ -380,6 +380,7 @@ import {
 } from "../packages/privatemode/src/manifest.js";
 test("explicit CDN admission records every adopted change before returning and fails closed on logging or redirects", async () => {
   const events: string[] = [];
+  const shipped = Buffer.from((await shippedManifestPolicy.admit(AbortSignal.timeout(1000))).bytes).toString();
   let revision = 0;
   const policy = createRecordedCdnManifestPolicy({
     fetch: async (input, init) => {
@@ -389,19 +390,25 @@ test("explicit CDN admission records every adopted change before returning and f
       );
       assert.equal(init?.redirect, "error");
       assert.equal(init?.headers, undefined);
-      return Response.json({ Policies: {}, revision: revision++ });
+      return new Response(shipped + " ".repeat(revision++));
     },
     record: async (manifest) => {
       events.push(manifest.sha256);
     },
   });
+  const invalid = createRecordedCdnManifestPolicy({
+    fetch: async () => Response.json({ Policies: {} }),
+    record: async () => { events.push("invalid"); },
+  });
+  await assert.rejects(invalid.admit(AbortSignal.timeout(1000)), /TEE_MANIFEST_SCHEMA_REJECTED/);
+  assert.deepEqual(events, []);
   const first = await policy.admit(AbortSignal.timeout(1000));
   assert.equal(events[0], first.sha256);
   const second = await policy.admit(AbortSignal.timeout(1000));
   assert.equal(events[1], second.sha256);
   assert.notEqual(first.sha256, second.sha256);
   const broken = createRecordedCdnManifestPolicy({
-    fetch: async () => Response.json({ Policies: {} }),
+    fetch: async () => new Response(shipped),
     record: async () => {
       throw Error("disk full");
     },

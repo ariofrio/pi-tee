@@ -46,7 +46,7 @@ export const shippedManifestPolicy: ManifestAdmissionPolicy = {
 };
 export const MANIFEST_CDN_URL =
   "https://cdn.confidential.cloud/privatemode/v2/manifest.json";
-async function cdnBytes(signal: AbortSignal, networkFetch?: typeof globalThis.fetch) {
+async function cdnManifest(signal: AbortSignal, networkFetch?: typeof globalThis.fetch): Promise<AdmittedManifest> {
   const response = await fetchUpstream(
     networkFetch ?? globalThis.fetch,
     MANIFEST_CDN_URL,
@@ -59,15 +59,15 @@ async function cdnBytes(signal: AbortSignal, networkFetch?: typeof globalThis.fe
     (response.url && response.url !== MANIFEST_CDN_URL)
   )
     throw new TeeError("TEE_WORKLOAD_PIN_REJECTED");
-  return readBoundedBody(response.body, 1024 * 1024, signal);
+  const bytes = await readBoundedBody(response.body, 1024 * 1024, signal);
+  checkManifestSchema(bytes);
+  return { bytes, sha256: createHash("sha256").update(bytes).digest("hex"), source: MANIFEST_CDN_URL };
 }
 
 export function createReleaseAttestedManifestPolicy(networkFetch?: typeof globalThis.fetch): ManifestAdmissionPolicy {
   return {
     async admit(signal) {
-      const bytes = await cdnBytes(signal, networkFetch);
-      checkManifestSchema(bytes);
-      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const { bytes, sha256 } = await cdnManifest(signal, networkFetch);
       const source = await verifyManifestRelease(sha256, signal, networkFetch);
       signal.throwIfAborted();
       return { bytes, sha256, source };
@@ -81,30 +81,15 @@ export function createRecordedCdnManifestPolicy(options: {
 }): ManifestAdmissionPolicy {
   return {
     async admit(signal) {
-      const bytes = await cdnBytes(signal, options.fetch);
-      const parsed = JSON.parse(
-        new TextDecoder("utf-8", { fatal: true }).decode(bytes),
-      );
-      if (
-        !parsed ||
-        typeof parsed.Policies !== "object" ||
-        !parsed.Policies ||
-        Array.isArray(parsed.Policies)
-      )
-        throw new TeeError("TEE_WORKLOAD_PIN_REJECTED");
-      const manifest = {
-        bytes,
-        sha256: createHash("sha256").update(bytes).digest("hex"),
-        source: MANIFEST_CDN_URL,
-      };
-      await options.record(manifest, signal);
+      const manifest = await cdnManifest(signal, options.fetch);
+      await options.record({ ...manifest, bytes: Uint8Array.from(manifest.bytes) }, signal);
       signal.throwIfAborted();
       return manifest;
     },
   };
 }
+// Provider-managed policies share the single journal write in openSession.
 export function manifestPolicyFromEnvironment(
-  record: (manifest: AdmittedManifest, signal: AbortSignal) => Promise<void>,
   networkFetch?: typeof globalThis.fetch,
   env: NodeJS.ProcessEnv = process.env,
 ): ManifestAdmissionPolicy {
@@ -113,7 +98,7 @@ export function manifestPolicyFromEnvironment(
   if (mode === "release-attested" && !path)
     return createReleaseAttestedManifestPolicy(networkFetch);
   if (mode === "logged-cdn" && !path)
-    return createRecordedCdnManifestPolicy({ record, fetch: networkFetch });
+    return { admit: signal => cdnManifest(signal, networkFetch) };
   if (mode !== "hard-pin") throw new TeeError("TEE_WORKLOAD_PIN_REJECTED");
   if (!path) return shippedManifestPolicy;
   let pin: Promise<ManifestAdmissionPolicy> | undefined;

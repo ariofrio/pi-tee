@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readFile, rename, rm, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, open, readFile, rename, rm, rmdir, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -76,9 +76,11 @@ async function reserve(dir: string | undefined) {
   });
   if (last) {
     if (!last.isFile() || last.mtimeMs + 120000 > Date.now()) throw new TeeError(unavailable);
-    await rm(path);
+    const now = new Date();
+    await utimes(path, now, now);
+  } else {
+    await writeFile(path, "", { flag: "wx", mode: 0o600 });
   }
-  await writeFile(path, "", { flag: "wx", mode: 0o600 }).catch(() => { throw new TeeError(unavailable); });
 }
 
 export async function verifyManifestRelease(
@@ -86,6 +88,7 @@ export async function verifyManifestRelease(
   directory = injectedFetch ? undefined : defaultDirectory(),
 ): Promise<string> {
   const persistent = !injectedFetch || !!directory;
+  let lock: string | undefined;
   const url = (tag: string) => `https://github.com/${repo}/releases/tag/${tag}`;
   async function get(path: string) {
     const fetch: typeof globalThis.fetch = async (input, init) => {
@@ -141,6 +144,13 @@ export async function verifyManifestRelease(
       assertPublished(entry.release, signed, digest);
       return url(signed.tag);
     }
+    // Serialize the expired-marker check, renewal and any later rate-limit
+    // reset across processes. A competing miss fails closed; hits never lock.
+    if (directory) {
+      const path = join(directory, "discovery.lock");
+      await mkdir(path, { mode: 0o700 }).catch(() => { throw new TeeError(unavailable); });
+      lock = path;
+    }
     if (persistent) await reserve(directory);
     const page = await get(`/attestations/sha256:${digest}?predicate_type=release&per_page=100`);
     if (!Array.isArray(page?.attestations) || page.attestations.length > 100) throw new TeeError(rejected);
@@ -167,5 +177,7 @@ export async function verifyManifestRelease(
   } catch (error) {
     signal.throwIfAborted();
     throw error instanceof TeeError ? error : new TeeError(rejected);
+  } finally {
+    if (lock) await rmdir(lock).catch(() => { throw new TeeError(unavailable); });
   }
 }
