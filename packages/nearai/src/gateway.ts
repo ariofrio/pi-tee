@@ -2,10 +2,11 @@ import { authenticateResponse, TeeError, withAbort, type runNvidiaVerifier, type
 import { NEAR_BASE_URL } from "./catalog.js";
 import { createNearCpuVerifier, type NearHostRating } from "./cpu.js";
 import { NearDirectChannel } from "./direct-channel.js";
+import { NearSnpEvidence, parseReport } from "./dstack.js";
 import { nearModelVerification, observeNearGpuEvidence } from "./gpu.js";
 
 export interface NearGatewaySeams {
-  cpu?: Pick<Parameters<typeof createNearCpuVerifier>[0], "collateral" | "verify">;
+  cpu?: Pick<Parameters<typeof createNearCpuVerifier>[0], "collateral" | "verify" | "snpFetch" | "snpVerify">;
   channel?: Pick<NearDirectChannel, "request" | "fetch" | "approve" | "close">;
   runNvidiaVerifier?: typeof runNvidiaVerifier;
 }
@@ -19,9 +20,13 @@ export async function openNearGatewayTransport(apiKey: string, signal: AbortSign
   signal.throwIfAborted();
   const channel = seams.channel ?? new NearDirectChannel(new URL(NEAR_BASE_URL).origin, signal, {}, { gatewayModel: model });
   const ratings: NearHostRating[] = [], observed: string[] = [];
-  const tdxQuote = createNearCpuVerifier({ ...seams.cpu, signal, onRating: rating => ratings.push(rating) });
+  const snp = new NearSnpEvidence();
+  const tdxQuote = createNearCpuVerifier({ ...seams.cpu, signal, snp, onRating: rating => ratings.push(rating) });
   class ChannelEvidence extends AttestationClient {
-    protected override requestGatewayAttestation(request: Request) { return channel.request(request); }
+    protected override async requestGatewayAttestation(request: Request) {
+      const result = await channel.request(request);
+      return { ...result, response: await snp.requireIntelGateway(result.response, signal) };
+    }
   }
   const evidence = new ChannelEvidence({ apiKey, baseUrl: `${NEAR_BASE_URL}/` });
   let peer: string | undefined;
@@ -37,11 +42,14 @@ export async function openNearGatewayTransport(apiKey: string, signal: AbortSign
         const response = await channel.fetch(request);
         const url = new URL(request.url);
         if (url.pathname === "/v1/attestation/report" && url.searchParams.has("model") && response.ok) {
-          const data = await response.json() as { model_attestations?: Record<string, unknown>[] };
-          if (Array.isArray(data.model_attestations)) for (const attestation of data.model_attestations) {
-            if (typeof attestation.nvidia_payload === "string") observed.push(...await observeNearGpuEvidence(attestation.nvidia_payload, url.searchParams.get("nonce")!, { signal, run: seams.runNvidiaVerifier }));
-            // GPU coverage is unknown. Preserve the CPU evidence; do not let GPU diagnostics gate G3.
-            delete attestation.nvidia_payload;
+          const data = parseReport(new Uint8Array(await response.arrayBuffer())) as { model_attestations?: Record<string, unknown>[] };
+          if (Array.isArray(data.model_attestations)) {
+            for (const attestation of data.model_attestations) {
+              if (typeof attestation.nvidia_payload === "string") observed.push(...await observeNearGpuEvidence(attestation.nvidia_payload, url.searchParams.get("nonce")!, { signal, run: seams.runNvidiaVerifier }));
+              // GPU coverage is unknown. Preserve the CPU evidence; do not let GPU diagnostics gate G3.
+              delete attestation.nvidia_payload;
+            }
+            data.model_attestations = data.model_attestations.map(attestation => snp.admit(attestation));
           }
           return Response.json(data, { status: response.status });
         }

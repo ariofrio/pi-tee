@@ -10,7 +10,7 @@ export { NEAR_BASE_URL, parseNearCatalog } from "./catalog.js";
 
 export const NEAR_ASSUMPTIONS = [
   "Local Pi, runtime, extensions, tools and the pinned NEAR SDK are trusted.",
-  "Intel signatures, revocation and fresh nonce/key binding are required; H1 additionally requires local TDX SVN and collateral-edition floors. GPU coverage is unknown (G3); optional details are appraised locally, never through NRAS.",
+  "Intel TDX or, for SEV-SNP model CVMs, AMD signatures, revocation and fresh nonce/key binding are required; H1 additionally requires the local TDX SVN and collateral-edition floors or the SEV-SNP firmware floors. SEV-SNP launch configuration replaces RTMR3 replay. GPU coverage is unknown (G3); optional details are appraised locally, never through NRAS.",
   "NEAR gateway/model release, key-service, shared-key recipient and runtime deployment authorities remain trusted under provider-trust positions.",
   "Gateway OHTTP and model field encryption follow the SDK protocol on one owned connection to the quote-bound TLS key; gateway replicas share that key, so serving-instance identity is not established.",
   "A model-signed response is required before any completion or tool call is exposed; its shared signer does not identify one approved serving instance.",

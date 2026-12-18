@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 
 // Public, credential-free check of the NEAR direct route's evidence: a fresh
-// client nonce, the owned TLS channel, Intel quote verification under the
-// route's CPU policy and NVIDIA's local GPU verifier under the route's default
+// client nonce, the owned TLS channel, Intel quote or AMD SEV-SNP report
+// verification under the route's CPU policy and NVIDIA's local GPU verifier under the route's default
 // GPU policy, which fails closed on hardware it does not admit. Reports the
 // Intel status, host level and NVIDIA's verdict either way.
 // No inference; nothing is saved.
@@ -18,6 +18,7 @@ const { NearDirectChannel } = await import("../packages/nearai/src/direct-channe
 const { createNearProvider } = await import("../packages/nearai/src/index.js");
 const { discoverNearDirectEndpoints } = await import("../packages/nearai/src/discovery.js");
 const { createNearCpuVerifier } = await import("../packages/nearai/src/cpu.js");
+const { NearSnpEvidence } = await import("../packages/nearai/src/dstack.js");
 const { checkNearGpuEvidence, nearModelVerification } = await import("../packages/nearai/src/gpu.js");
 const { runNvidiaVerifier } = await import("pi-tee-core");
 
@@ -30,8 +31,12 @@ assert.ok(model && models.some(candidate => candidate.id === model), "Choose a d
 const endpoints = await discoverNearDirectEndpoints(models, { fetch: globalThis.fetch, signal });
 const baseUrl = `https://${endpoints.get(model)![0]!}/v1`;
 const channel = new NearDirectChannel(new URL(baseUrl).origin, signal);
+const snp = new NearSnpEvidence();
 class Evidence extends DirectAttestationClient {
-  protected override requestAttestation(request: Request) { return channel.request(request); }
+  protected override async requestAttestation(request: Request) {
+    const result = await channel.request(request);
+    return { ...result, response: await snp.admitResponse(result.response, signal) };
+  }
   fresh() { return this.fetchModelAttestationsWithOptions({ signingAlgo: "ed25519", includeSpkiFingerprint: true }); }
 }
 let gpuRuns = 0;
@@ -42,7 +47,7 @@ try {
   const fetched = await new Evidence({ baseUrl: `${baseUrl}/` }).fresh();
   const verified = await verifyDirectModelAttestations({
     ...fetched,
-    ...nearModelVerification(createNearCpuVerifier({ signal, onRating: rating => cpu.push(rating) }), payload => checkNearGpuEvidence(payload, { signal, run: async options => {
+    ...nearModelVerification(createNearCpuVerifier({ signal, snp, onRating: rating => cpu.push(rating) }), payload => checkNearGpuEvidence(payload, { signal, run: async options => {
       gpuRuns++;
       const result = await runNvidiaVerifier(options);
       try {

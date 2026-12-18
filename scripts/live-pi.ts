@@ -43,7 +43,7 @@ export default async function(pi) {
     const security = integration.getReport().routeDecisions?.find(route => route.picked)?.security;
     if (security) writeSync(3, JSON.stringify({type:"live_route_report",route:security.route,
       code:security.code,host:security.host,gpu:security.gpu,egress:security.egress,
-      intel:security.observed.filter(value=>/^Intel (UpToDate|OutOfDate)$/.test(value)),
+      hardware:security.observed.filter(value=>/^Intel (UpToDate|OutOfDate)$|^Authenticated SEV-SNP /.test(value)),
     }) + "\\n");
   });
 }
@@ -208,7 +208,7 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   if (gateway) assert.equal(gatewayVerified, true, "Gateway dispatch did not report A1/H1/G1/X2 and its credential boundary.");
   if (direct) {
     assert.ok(directReport?.code === 3 && [1, 2].includes(directReport?.host) && directReport?.gpu === 3 && directReport?.egress === 3, "Direct dispatch did not report A3/H1-or-H2/G3/X3.");
-    console.log(`PASS: near-direct A3 H${directReport.host} G3 X3; ${directReport.intel.join(", ")}.`);
+    console.log(`PASS: near-direct A3 H${directReport.host} G3 X3; ${directReport.hardware.map((line: string) => line.replace(/\.$/, "")).join(", ")}.`);
   }
   return { events, assistants, headersSeen, streamSeen };
 }

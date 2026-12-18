@@ -1,13 +1,14 @@
 import { authenticateResponse, TeeError, withAbort, type runNvidiaVerifier, type SdkTransport, type RouteSecurity } from "pi-tee-core";
 import { createNearCpuVerifier, type NearHostRating } from "./cpu.js";
 import { NearDirectChannel } from "./direct-channel.js";
+import { NearSnpEvidence } from "./dstack.js";
 import { nearModelVerification, observeNearGpuEvidence } from "./gpu.js";
 import { NEAR_DIRECT_HOST } from "./discovery.js";
 
 export interface NearDirectTarget { model: string; hostname: string }
 
 export async function openDirectNearTransport(apiKey: string, signal: AbortSignal, target: NearDirectTarget, seams: {
-  cpu?: Pick<Parameters<typeof createNearCpuVerifier>[0], "collateral" | "verify">;
+  cpu?: Pick<Parameters<typeof createNearCpuVerifier>[0], "collateral" | "verify" | "snpFetch" | "snpVerify">;
   channel?: Pick<NearDirectChannel, "request" | "fetch" | "approve" | "close">;
   runNvidiaVerifier?: typeof runNvidiaVerifier;
 } = {}): Promise<SdkTransport & { security: RouteSecurity }> {
@@ -19,13 +20,17 @@ export async function openDirectNearTransport(apiKey: string, signal: AbortSigna
   // GPU reports provide optional local status details; NEAR remains G3.
   const hostRatings: NearHostRating[] = [];
   const observed: string[] = [];
-  const tdxQuote = createNearCpuVerifier({ ...seams.cpu, signal, onRating: rating => hostRatings.push(rating) });
+  const snp = new NearSnpEvidence();
+  const tdxQuote = createNearCpuVerifier({ ...seams.cpu, signal, snp, onRating: rating => hostRatings.push(rating) });
   const appraisals = new Map<string, Promise<string[]>>();
   class BoundEvidence extends DirectAttestationClient {
     override fetchModelAttestations() {
       return this.fetchModelAttestationsWithOptions({ signingAlgo: "ed25519", includeSpkiFingerprint: true });
     }
-    protected override requestAttestation(request: Request) { return channel.request(request); }
+    protected override async requestAttestation(request: Request) {
+      const result = await channel.request(request);
+      return { ...result, response: await snp.admitResponse(result.response, signal) };
+    }
     protected override requestApi(request: Request) {
       request.headers.set("authorization", `Bearer ${apiKey}`);
       return channel.fetch(request);
