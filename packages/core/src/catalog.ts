@@ -48,6 +48,8 @@ type NativeEffort = { kwarg: "reasoning_effort" | "thinking_effort"; levels: rea
  * a mode the model's developer does not support. */
 const NATIVE_EFFORT: Record<string, NativeEffort> = {
   "qwen3-8-27b": { kwarg: "reasoning_effort", levels: ["low", "medium", "xhigh"], canDisable: true },
+  // Its "off" effort is reached through the switch; the template rejects it alongside enable_thinking.
+  "qwen4-35b-a3b": { kwarg: "reasoning_effort", levels: ["low", "high", "xhigh"], canDisable: true },
   "glm-5-2": { kwarg: "reasoning_effort", levels: ["high", "max"], canDisable: true },
   "glm-5-3": { kwarg: "reasoning_effort", levels: ["low", "high", "max"], canDisable: false },
   "glm-5-3-flash": { kwarg: "reasoning_effort", levels: ["low", "high", "max"], canDisable: false },
@@ -56,6 +58,7 @@ const NATIVE_EFFORT: Record<string, NativeEffort> = {
   // Its template reads no switch and defaults to "high"; "max" repeats "xhigh". Its "none"
   // effort still reasons, unseparated, in the answer.
   "inkling-2-small": { kwarg: "reasoning_effort", levels: ["minimal", "low", "medium", "high", "xhigh"], canDisable: false },
+  "inkling-2-mini": { kwarg: "reasoning_effort", levels: ["minimal", "low", "medium", "high", "xhigh"], canDisable: false },
 };
 
 function templateFamily(id: string) {

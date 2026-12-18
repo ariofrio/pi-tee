@@ -34,6 +34,7 @@ test("Pi's thinking level selects each known template's own effort, inside chat_
   const cases: [Model<"openai-completions">, Partial<Record<Level, unknown>>][] = [
     [chutes("Qwen/Qwen3.8-27B-TEE"), { off, low: { ...on, reasoning_effort: "low" }, medium: { ...on, reasoning_effort: "medium" }, high: { ...on, reasoning_effort: "xhigh" } }],
     [near("Qwen/Qwen3.8-27B"), { high: { ...on, reasoning_effort: "xhigh" } }],
+    [chutes("Qwen/Qwen4-35B-A3B-TEE"), { off, minimal: { ...on, reasoning_effort: "low" }, low: { ...on, reasoning_effort: "low" }, medium: { ...on, reasoning_effort: "high" }, high: { ...on, reasoning_effort: "high" }, xhigh: { ...on, reasoning_effort: "xhigh" } }],
     [chutes("moonshotai/Kimi-K3-TEE"), { off, low: { ...on, thinking_effort: "low" }, medium: { ...on, thinking_effort: "high" }, high: { ...on, thinking_effort: "high" }, max: { ...on, thinking_effort: "max" } }],
     [tinfoil("kimi-k3"), { off, high: { ...on, thinking_effort: "high" } }],
     [tinfoil("kimi-k3-1-pro"), { off: { thinking_effort: "low" }, low: { thinking_effort: "low" }, medium: { thinking_effort: "high" }, high: { thinking_effort: "high" }, max: { thinking_effort: "max" } }],
@@ -50,6 +51,7 @@ test("Pi's thinking level selects each known template's own effort, inside chat_
 
 test("Pi offers only the extra-high levels a known template names", () => {
   assert.deepEqual(getSupportedThinkingLevels(chutes("Qwen/Qwen3.8-27B-TEE")), ["off", "minimal", "low", "medium", "high", "xhigh"]);
+  assert.deepEqual(getSupportedThinkingLevels(chutes("Qwen/Qwen4-35B-A3B-TEE")), ["off", "minimal", "low", "medium", "high", "xhigh"]);
   assert.deepEqual(getSupportedThinkingLevels(chutes("moonshotai/Kimi-K3-TEE")), ["off", "minimal", "low", "medium", "high", "max"]);
   assert.deepEqual(getSupportedThinkingLevels(tinfoil("kimi-k3-1-pro")), ["off", "minimal", "low", "medium", "high", "max"]);
   assert.deepEqual(getSupportedThinkingLevels(chutes("Qwen/Qwen3.6-27B-TEE")), ["off", "minimal", "low", "medium", "high"]);
@@ -84,7 +86,7 @@ test("Tinfoil's effort map names the template's efforts; Pi's levels select them
   assert.deepEqual(await sent(ds, "off"), { kwargs: { thinking: false }, effort: undefined });
 });
 
-test("Inkling 2 Small takes its template's own effort names, and off selects its weakest effort", async () => {
+test("Inkling 2 Small and Mini take their template's own effort names, and off selects the weakest effort", async () => {
   // Tinfoil's catalog entry on 2026-11-20: effort only, no switch, mapped to stronger efforts.
   const inkling = tinfoil("inkling-2-small", { effort_map: { high: "max", low: "low", medium: "high" },
     params: { "/v1/chat/completions": { enable: { chat_template_kwargs: { reasoning_effort: "$EFFORT" } } } } });
@@ -93,6 +95,12 @@ test("Inkling 2 Small takes its template's own effort names, and off selects its
   assert.deepEqual(efforts, Object.fromEntries(Object.entries({ off: "minimal", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh" })
     .map(([level, effort]) => [level, { kwargs: { reasoning_effort: effort }, effort: undefined }])));
   assert.deepEqual(await sent(near("thinkingmachines/Inkling-2-Small"), "high"), { kwargs: { reasoning_effort: "high" }, effort: undefined });
+  // Mini's template differs from Small's only in generation markers.
+  const mini = chutes("thinkingmachines/Inkling-2-Mini-TEE");
+  assert.deepEqual(getSupportedThinkingLevels(mini), ["off", "minimal", "low", "medium", "high", "xhigh"]);
+  for (const [level, effort] of Object.entries({ off: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh" })) {
+    assert.deepEqual(await sent(mini, level as Level), { kwargs: { reasoning_effort: effort }, effort: undefined }, `mini ${level}`);
+  }
 });
 
 test("Privatemode GLM effort follows the template's own names; off selects its weakest effort", async () => {
