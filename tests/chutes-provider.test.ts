@@ -109,7 +109,8 @@ async function fixture(fault?: string, model = raw) {
       const bytes = new TextEncoder().encode(await response.text());
       return new Response(new ReadableStream({ start(controller) { controller.enqueue(bytes); }, cancel() { cancelled = true; } }), { headers: response.headers });
     }
-    return serverStream(opened.e2e_response_pk, ['data: {"id":"c1","choices":[{"index":0,"delta":{"reasoning_content":"checked","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n']);
+    return serverStream(opened.e2e_response_pk, ['data: {"id":"c1","choices":[{"index":0,"delta":{"reasoning_content":"checked","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n'],
+      fault === "late-after-done" || fault === "late-close" ? fault : undefined);
   };
   const cpu = {
     collateral: async () => ({ tcb_info: '{"tcbEvaluationDataNumber":20}', qe_identity: '{"tcbEvaluationDataNumber":20}' }) as Collateral,
@@ -358,6 +359,20 @@ test("unavailable evidence and a rate-limited invocation report a fixed cause wi
       const text = formatProviderReport(integration.getReport());
       assert.match(text, expected);
       assert.ok(!text.includes("chutes_version") && !text.includes("private-prompt"), text);
+    } finally { await f.remove(); }
+  }
+});
+
+test("a sealed record arriving in a later network read after the sealed [DONE] fails the native request", async () => {
+  for (const [fault, stopReason] of [["late-after-done", "error"], ["late-close", "stop"]] as const) {
+    const f = await fixture(fault);
+    try {
+      const integration = createChutesProvider({ policy: "trust-provider-and-host,host=current", catalogFetch: f.fetch, seams: { fetch: f.fetch, invoke: f.fetch, cpu: f.cpu } });
+      await integration.initializeCatalog();
+      const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!, context, { apiKey: "synthetic-key" }).result();
+      assert.equal(result.stopReason, stopReason, `${fault}: ${result.errorMessage}`);
+      if (fault === "late-after-done") assert.equal(result.errorMessage, "TEE_RESPONSE_REJECTED");
+      assert.ok(!JSON.stringify(result.content).includes("late"), fault);
     } finally { await f.remove(); }
   }
 });

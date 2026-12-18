@@ -32,7 +32,12 @@ A 429 carries `retry-after`, `content-type`, `content-length`, `server`, `via` a
   - Bun: three Qwen requests finished.
   - Before the change, on Node: the first request took 10.5 s and the second failed with the 429 above.
 - **Retry-After waiting.** Synthetic tests cover the wait; no live request was rate-limited on the single-instance route.
-- **Intermittent response failures.** Some Gemma requests on Bun and Node failed with `TEE_RESPONSE_REJECTED` after admission. This came from how pi-tee read the end of Chutes' response stream, not from evidence.
+- **Intermittent response failures.** Some admitted `google/gemma-4-31B-turbo-TEE` requests failed with `TEE_RESPONSE_REJECTED`: 2 of 4 on Bun in one run, and 1 of 4 on Node in another. Each stream ended with the instance's encrypted `data: [DONE]` and no plaintext `data: [DONE]`, which pi-tee then required. A failure occurred whenever the stream closed before Pi stopped reading. This happened on every runtime and had nothing to do with evidence. Live instances seal the `[DONE]` line and its blank framing line as two separate events. The end of a stream is now the encrypted `[DONE]`.
+- **After the stream-end fix.**
+  - Twelve back-to-back `google/gemma-4-31B-turbo-TEE` requests (eight on Node, four on Bun) all finished at H1, along with three Qwen3.8 requests on Bun.
+  - Three `thinkingmachines/Inkling-2-Mini-TEE` requests on Node ended authenticated with `length`, because the harness's 64-token cap went to reasoning.
+  - On Node, the capped Pi suite on Qwen3.8 passed with policy `trust-provider-and-host,host=current`: compiled extension, login and catalog, completion with usage, stored-key precedence, a Unicode tool follow-up, reasoning, and RPC cancellation.
+  - Pi now receives `[DONE]` only after a clean close. With that change, eight more gemma-4-31B-turbo requests (four on Node, four on Bun) finished at H1, and the Node Pi suite passed again.
 
 ## VM image 1.6.0 layout
 

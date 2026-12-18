@@ -40,14 +40,44 @@ export function acceptRequest(blob: Uint8Array, serverSecret: Uint8Array) {
   return JSON.parse(gunzipSync(nativeAead("open", k, bytes.subarray(1088, 1100), bytes.subarray(1100))).toString());
 }
 
-export function serverStream(responsePk: string, chunks: string[], fault?: "tag" | "replay" | "plain" | "truncated") {
+export type StreamFault = "tag" | "replay" | "plain" | "truncated" | "no-outer-done" | "outer-done-only" | "after-done" | "usage-after-done"
+  | "data-after-done-in-chunk" | "data-no-space" | "sealed-event-field" | "late-after-done" | "late-close";
+
+const LATE = 'data: {"choices":[{"index":0,"delta":{"content":"late"}}]}\n\n';
+
+/**
+ * Chutes' stream: e2e_init, sealed SSE records, a sealed inner [DONE] and its sealed blank line, then (sometimes) a
+ * plaintext outer [DONE]. The `late-*` faults deliver the tail 200 ms after the sealed [DONE], as a separate network
+ * read: a trailing sealed record for `late-after-done`, only the close for `late-close`.
+ */
+export function serverStream(responsePk: string, chunks: string[], fault?: StreamFault) {
   const exchange = ml_kem768.encapsulate(Buffer.from(responsePk, "base64"));
   const k = key(exchange.sharedSecret, exchange.cipherText, "e2e-stream-v1");
-  const events = chunks.map(text => encrypt(k, text));
+  const sealed = [...chunks];
+  if (fault === "data-no-space") sealed.push('data:{"choices":[{"index":0,"delta":{"content":"unchecked"}}]}\n\n');
+  if (fault === "sealed-event-field") sealed.push("event: error\n\n");
+  if (fault === "data-after-done-in-chunk") sealed.push(`data: [DONE]\n\n${LATE}`);
+  // Live instances seal the [DONE] line and its blank framing line as separate events.
+  else if (fault !== "truncated" && fault !== "outer-done-only") sealed.push("data: [DONE]\n", "\n");
+  if (fault === "after-done") sealed.push(LATE);
+  const events = sealed.map(text => encrypt(k, text));
   if (fault === "tag") events[0] = Buffer.alloc(50).toString("base64");
   if (fault === "replay") events.splice(1, 0, events[0]!);
-  return new Response(`data: ${JSON.stringify({ e2e_init: Buffer.from(exchange.cipherText).toString("base64") })}\n\n` +
-    events.map(e2e => `data: ${JSON.stringify({ e2e })}\n\n`).join("") +
+  const head = `data: ${JSON.stringify({ e2e_init: Buffer.from(exchange.cipherText).toString("base64") })}\n\n` +
+    events.map(e2e => `data: ${JSON.stringify({ e2e })}\n\n`).join("");
+  const headers = { "content-type": "text/event-stream" };
+  if (fault === "late-after-done" || fault === "late-close") {
+    const tail = fault === "late-after-done" ? `data: ${JSON.stringify({ e2e: encrypt(k, LATE) })}\n\n` : "";
+    const encoder = new TextEncoder();
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(head));
+        setTimeout(() => { if (tail) controller.enqueue(encoder.encode(tail)); controller.close(); }, 200);
+      },
+    }), { headers });
+  }
+  return new Response(head +
     (fault === "plain" ? 'data: {"choices":[{"delta":{"content":"injected"}}]}\n\n' : "") +
-    (fault === "truncated" ? "" : "data: [DONE]\n\n"), { headers: { "content-type": "text/event-stream" } });
+    (fault === "usage-after-done" ? 'data: {"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n' : "") +
+    (fault === "truncated" || fault === "no-outer-done" ? "" : "data: [DONE]\n\n"), { headers });
 }

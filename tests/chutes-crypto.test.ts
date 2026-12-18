@@ -27,3 +27,27 @@ test("Chutes rejects unauthenticated, replayed, corrupt and incomplete streaming
     await assert.rejects(decryptE2eeStream(serverStream(opened.e2e_response_pk, [chunk], fault), sealed.responseSecret, AbortSignal.timeout(10000)).text());
   }
 });
+
+test("Chutes' authenticated inner [DONE] ends the stream with or without the plaintext outer [DONE]", async () => {
+  const server = ml_kem768.keygen();
+  for (const fault of [undefined, "no-outer-done", "late-close"] as const) {
+    const sealed = createE2eeRequest(Buffer.from(server.publicKey).toString("base64"), {});
+    const opened = acceptRequest(sealed.body, server.secretKey);
+    const chunk = 'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n';
+    // Read to EOF: the end must not depend on the consumer cancelling after [DONE].
+    assert.equal(await decryptE2eeStream(serverStream(opened.e2e_response_pk, [chunk], fault), sealed.responseSecret, AbortSignal.timeout(10000)).text(),
+      chunk + "data: [DONE]\n\n", String(fault));
+  }
+});
+
+test("Chutes rejects an end without the inner [DONE] and any data after it", async () => {
+  const server = ml_kem768.keygen();
+  for (const fault of ["truncated", "outer-done-only", "after-done", "usage-after-done", "data-after-done-in-chunk", "late-after-done",
+    "data-no-space", "sealed-event-field"] as const) {
+    const sealed = createE2eeRequest(Buffer.from(server.publicKey).toString("base64"), {});
+    const opened = acceptRequest(sealed.body, server.secretKey);
+    const chunk = 'data: {"id":"c1","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n';
+    const text = decryptE2eeStream(serverStream(opened.e2e_response_pk, [chunk], fault), sealed.responseSecret, AbortSignal.timeout(10000)).text();
+    await assert.rejects(text, fault);
+  }
+});

@@ -27,7 +27,9 @@ export function decryptE2eeStream(response: Response, secret: Uint8Array, signal
   const encoder = new TextEncoder();
   let pending = "";
   let streamKey: Buffer | undefined;
-  let finished = false;
+  // The instance's sealed [DONE] ends the stream. Chutes may or may not relay a plaintext [DONE] after it;
+  // that one is unauthenticated, so it can neither end the stream nor be required.
+  let sealedDone = false;
   let done = false;
   const nonces = new Set<string>();
   const reader = response.body.getReader();
@@ -50,15 +52,14 @@ export function decryptE2eeStream(response: Response, secret: Uint8Array, signal
           if (!line.startsWith("data: ") || done) fail();
           const raw = line.slice(6);
           if (raw === "[DONE]") {
-            if (!streamKey || !finished) fail();
+            if (!sealedDone) fail();
             done = true;
-            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
             continue;
           }
           const event = JSON.parse(raw);
           if (!event || typeof event !== "object" || Array.isArray(event)) fail();
           if (Object.keys(event).length === 1 && event.e2e_init) {
-            if (streamKey) fail();
+            if (streamKey || sealedDone) fail();
             const ct = base64(event.e2e_init, 1088);
             const shared = ml_kem768.decapsulate(ct, secret);
             streamKey = key(shared, ct, "e2e-stream-v1");
@@ -72,15 +73,21 @@ export function decryptE2eeStream(response: Response, secret: Uint8Array, signal
             if (nonces.has(nonce) || nonces.size >= 100000) fail();
             nonces.add(nonce);
             const text = new TextDecoder("utf-8", { fatal: true }).decode(chacha20poly1305(streamKey!, bytes.subarray(0, 12)).decrypt(bytes.subarray(12)));
-            // The protocol encrypts complete SSE records, including the final choice.
-            for (const data of text.split(/\r?\n/).filter(line => line.startsWith("data: "))) {
-              if (data.slice(6) === "[DONE]") { finished = true; continue; }
-              const item = JSON.parse(data.slice(6));
-              if (item.error) fail();
-              if (item.choices?.some((choice: any) => choice.index === 0 && typeof choice.finish_reason === "string")) finished = true;
+            // Each sealed line must be blank or `data: ` with a JSON object or [DONE]; nothing but blank lines may
+            // follow the sealed [DONE]. Only validated events are passed on, one per line, and [DONE] itself is
+            // held until the stream closes cleanly, so a consumer that stops reading there cannot miss trailing data.
+            const out: string[] = [];
+            for (const sealedLine of text.split(/\r?\n/)) {
+              if (!sealedLine) continue;
+              if (sealedDone || !sealedLine.startsWith("data: ")) fail();
+              const data = sealedLine.slice(6);
+              if (data === "[DONE]") { sealedDone = true; continue; }
+              const item = JSON.parse(data);
+              if (!item || typeof item !== "object" || Array.isArray(item) || item.error) fail();
+              out.push(`data: ${data}\n\n`);
             }
-            controller.enqueue(encoder.encode(text.endsWith("\n\n") ? text : text.trimEnd() + "\n\n"));
-          } else if (Object.keys(event).every(field => ["usage", "model"].includes(field)) && event.usage && streamKey) {
+            if (out.length) controller.enqueue(encoder.encode(out.join("")));
+          } else if (Object.keys(event).every(field => ["usage", "model"].includes(field)) && event.usage && streamKey && !sealedDone) {
             // Billing counters are provider metadata, not enclave-authenticated content.
             const usage = event.usage;
             if (Object.keys(usage).some(field => !["prompt_tokens", "completion_tokens", "total_tokens"].includes(field)) ||
@@ -94,11 +101,12 @@ export function decryptE2eeStream(response: Response, secret: Uint8Array, signal
         throw new TeeError("TEE_RESPONSE_REJECTED");
       }
     },
-    flush() {
+    flush(controller) {
       cleanup();
       signal.removeEventListener("abort", abort);
       decoder.decode();
-      if (!done || pending.trim()) fail();
+      if (!sealedDone || pending.trim()) fail();
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
     },
   });
   const source = new ReadableStream<Uint8Array>({

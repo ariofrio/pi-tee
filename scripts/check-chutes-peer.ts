@@ -71,7 +71,7 @@ assert.equal(ours.responseSecret.length, theirs.response_sk.length);
 const stream = await serverStream(openedOurs.e2e_response_pk, chunks).text();
 const sealed = stream.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
 const streamKey = peer.decrypt_stream_init(ours.responseSecret.slice(), sealed[0].e2e_init);
-assert.deepEqual(sealed.slice(1).map(event => peer.decrypt_stream_chunk(event.e2e, streamKey)), chunks);
+assert.deepEqual(sealed.slice(1).map(event => peer.decrypt_stream_chunk(event.e2e, streamKey)), [...chunks, "data: [DONE]\n", "\n"]);
 const tampered = Buffer.from(sealed[1].e2e, "base64"); tampered[tampered.length - 1]! ^= 1;
 assert.throws(() => peer.decrypt_stream_chunk(tampered.toString("base64"), streamKey));
 assert.deepEqual(await events(decryptE2eeStream(new Response(stream, { headers: { "content-type": "text/event-stream" } }), ours.responseSecret, AbortSignal.timeout(10000))),
