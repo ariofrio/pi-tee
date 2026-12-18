@@ -128,6 +128,26 @@ test("Privatemode ratings use credentialed live discovery, not the snapshot; no 
   assert.equal(missing.rows.length, 0);
 });
 
+test("Privatemode ratings appraise new tool models and aliases without publishing or sending a prompt", async () => {
+  const paths: string[] = [];
+  const tasks = ["generate", "tool_calling"];
+  const integration = createPrivatemodeProvider({ networkFetch: async (input, init) => {
+    const request = new Request(input, init);
+    paths.push(new URL(request.url).pathname);
+    if (request.url.endsWith("/v1/models")) return Response.json({ data: [
+      { id: "new-chat", tasks }, { id: "new-latest", tasks }, { id: "not-chat", tasks: ["generate"] },
+    ] });
+    return new Response(null, { status: 503 });
+  } });
+  const report = await ratingsReport([integration], () => key, commit);
+  assert.deepEqual(report.rows.map(r => [r.model, r.error?.code]), [
+    ["new-chat", "TEE_WORKLOAD_PIN_REJECTED"], ["new-latest", "TEE_WORKLOAD_PIN_REJECTED"],
+    ["not-chat", "TEE_MODEL_UNAVAILABLE"],
+  ]);
+  assert.deepEqual(paths, ["/v1/models", "/privatemode/v2/manifest.json", "/privatemode/v2/manifest.json"]);
+  assert.equal(integration.getReport().catalogModels, 0);
+});
+
 test("the Tinfoil helper's allowlisted envelope rejection reaches ratings directly", async () => {
   await assert.rejects(verifyPublicBuildArtifacts({ raw: "{}", nonce: "0".repeat(64), repo: "test/example",
     signal: AbortSignal.timeout(15000), evidenceFetch: async () => { throw Error(); } }),

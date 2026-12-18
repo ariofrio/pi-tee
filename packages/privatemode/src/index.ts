@@ -7,11 +7,7 @@ import {
   TeeError,
   type PolicyMode,
 } from "pi-tee-core";
-import {
-  privatemodeCatalog,
-  PRIVATEMODE_MODELS,
-  SHIPPED_CATALOG,
-} from "./catalog.js";
+import { privatemodeCatalog, SHIPPED_CATALOG } from "./catalog.js";
 import {
   manifestPolicyFromEnvironment,
   manifestRecorder,
@@ -38,7 +34,7 @@ export const PRIVATEMODE_ASSUMPTIONS = [
   "X3: container logs are operator-readable; the OTLP relay forwards raw bodies to an unattested collector without a payload-field allowlist. Content-free egress and plaintext-free storage are not verified.",
   "Default release-attested: manifest changes require a public immutable edgelesssys/privatemode-public release. Trust GitHub's release Attester and timestamp service. This is not build provenance; no public transparency log or rollback protection. On cache hits, prior anonymous visibility relies on trusted local cache state, not the signature. CDN sees IP/timing; GitHub also sees the manifest digest and tag. TEE_MANIFEST_RELEASE_UNAVAILABLE can mean the CDN led publication; retry later. TEE_MANIFEST_RELEASE_REJECTED or TEE_MANIFEST_SCHEMA_REJECTED blocks unverified or incompatible evidence.",
   "Opt-in modes: hard-pin rejects every changed manifest; explicit logged-cdn authorizes newly fetched CDN bytes only after saving their change record. The SDK never re-fetches on mismatch. No proxyless API, NRAS, rotation refresh, redirect or inference resend. Pi tools/extensions and other providers remain outside this provider's boundary.",
-  "Catalog starts from the shipped tool-chat snapshot. Credentialed native refresh filters live /v1/models to the three admitted model IDs; catalog claims never raise levels. Prices are unavailable; Reasoning-off/minimal maps to low for these effort-only models; GLM medium/high maps to high.",
+  "Credentialed /v1/models replaces the startup snapshot with generation + tool-calling IDs, including aliases. Catalog claims never authorize keys or raise levels. Prices are unavailable. Unknown templates use server defaults.",
   "Provider retention, training and audit commitments have not been appraised and never gate admission. Physical host attacks are outside the model.",
 ];
 export function createPrivatemodeProvider(
@@ -65,9 +61,10 @@ export function createPrivatemodeProvider(
     apiKeyEnv: "PRIVATEMODE_API_KEY",
     policy: options.policy ?? resolvePolicy(process.env.PI_TEE_POLICY),
     assumptions: PRIVATEMODE_ASSUMPTIONS,
+    bootstrapCatalog: privatemodeCatalog(SHIPPED_CATALOG),
     catalogFetch: async (input, init) => {
       const key = catalogAuth.getStore();
-      if (!key) return Response.json(SHIPPED_CATALOG);
+      if (!key) throw new TeeError("TEE_API_KEY_REQUIRED");
       const response = await (options.networkFetch ?? globalThis.fetch)(
         `${PRIVATEMODE_BASE_URL}/models`,
         {
@@ -84,14 +81,12 @@ export function createPrivatemodeProvider(
       return response;
     },
     parseCatalog: privatemodeCatalog,
-    availableModelIds: PRIVATEMODE_MODELS,
     openSdkTransport: async () => {
       throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
     },
     routes: [
       {
         id: "privatemode-mesh",
-        modelIds: PRIVATEMODE_MODELS,
         potential: {
           route: "privatemode-mesh",
           provider: "Privatemode",
@@ -135,7 +130,7 @@ export function createPrivatemodeProvider(
         : undefined;
     return key
       ? catalogAuth.run(key, () => refresh(context))
-      : refresh(context);
+      : refresh({ ...context, allowNetwork: false });
   };
   const discover = integration.discoverRatings;
   integration.discoverRatings = async (key, signal) => {

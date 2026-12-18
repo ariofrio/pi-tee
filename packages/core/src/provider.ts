@@ -59,6 +59,8 @@ export interface ProviderDefinition {
   parseCatalog(value: unknown, context: { fetch: typeof globalThis.fetch; signal: AbortSignal }): TeeCatalogModel[] | Promise<TeeCatalogModel[]>;
   requireDeclaredTee?: boolean;
   modelVisibility?: ModelVisibility;
+  /** Startup metadata only; never persist it or count it as a fresh discovery. */
+  bootstrapCatalog?: readonly TeeCatalogModel[];
   catalogFetch?: typeof globalThis.fetch;
   availableModelIds?: readonly string[];
   openSdkTransport(options: { apiKey: string; signal: AbortSignal; model: TeeCatalogModel }): Promise<SdkTransport>;
@@ -553,6 +555,11 @@ export function createTeeProvider(definition: ProviderDefinition) {
       return { modelIds, routes };
     },
     async initializeCatalog(signal = AbortSignal.timeout(8000)) {
+      if (definition.bootstrapCatalog) {
+        if (checkedAt === undefined) catalog = structuredClone(definition.bootstrapCatalog);
+        updateReport();
+        return;
+      }
       try { catalog = await fetchCatalog(signal); }
       catch { report.catalogError = "TEE_CATALOG_FAILED"; throw new TeeError("TEE_CATALOG_FAILED"); }
       checkedAt = Date.now();

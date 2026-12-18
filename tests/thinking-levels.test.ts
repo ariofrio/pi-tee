@@ -132,6 +132,29 @@ test("Privatemode GLM effort follows the template's own names; off selects its w
   assert.deepEqual(efforts, { off: "low", low: "low", medium: "high", high: "high", max: "max" });
 });
 
+test("Privatemode uses only known top-level template efforts, including dated checkpoints", async () => {
+  const chat = (id: string, effort?: unknown) => privatemodeCatalog({ data: [
+    { id, tasks: ["generate", "tool_calling"], capabilities: { effort } },
+  ] })[0]!;
+  const supported = { supported: true };
+  const advertised = { ...supported, none: supported, low: supported, high: supported, max: supported };
+  for (const model of [chat("deepseek-v4.1-flash-0101"), chat("deepseek-v4.1-flash", advertised),
+    chat("glm-5.3-flash", advertised)]) {
+    assert.deepEqual(getSupportedThinkingLevels(model), ["off", "minimal", "low", "medium", "high", "max"]);
+    for (const [level, effort] of Object.entries({ off: "none", minimal: "low", low: "low", medium: "high", high: "high", max: "max" })) {
+      assert.deepEqual(await sent(model, level as Level), { kwargs: undefined, effort }, model.id);
+    }
+  }
+  const gpt = chat("example/gpt-oss-20b");
+  assert.deepEqual(await sent(gpt, "off"), { kwargs: undefined, effort: "low" });
+  assert.equal((await sent(gpt, "medium")).effort, "medium");
+  for (const model of [chat("deepseek-v4.1-flash-other", advertised), chat("future", advertised),
+    chat("deepseek-v4.1-flash", { supported: false })]) {
+    assert.deepEqual(getSupportedThinkingLevels(model), ["off"]);
+    assert.deepEqual(await sent(model, "high", "full"), { kwargs: undefined, effort: undefined });
+  }
+});
+
 test("Chutes DeepSeek-V4-Flash-0731 receives its serving profile's effort as a top-level field", async () => {
   const ds = chutes("deepseek-ai/DeepSeek-V4-Flash-0731-TEE");
   assert.deepEqual(getSupportedThinkingLevels(ds), ["off", "minimal", "low", "medium", "high"]);

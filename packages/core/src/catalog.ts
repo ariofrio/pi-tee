@@ -79,6 +79,28 @@ export function nativeEffortLevels(levels: readonly string[], off?: string): Non
   return map;
 }
 
+// Top-level reasoning_effort is a different interface from chat_template_kwargs.
+// A host may advertise fewer levels, or explicitly support disabling GLM.
+const TOP_LEVEL_EFFORT = {
+  "glm-5-3": { match: /^glm-5-3(?:-flash)?$/, levels: NATIVE_EFFORT["glm-5-3"]!.levels, disable: "advertised" },
+  "deepseek-v4-1-flash": { match: /^deepseek-v4-1-flash(?:-\d{4})?$/, levels: ["low", "high", "max"], disable: "native" },
+  "gpt-oss": { match: /^gpt-oss-\d+b$/, levels: ["low", "medium", "high"], disable: "never" },
+} as const;
+type TopLevelFamily = keyof typeof TOP_LEVEL_EFFORT;
+
+export function topLevelTemplateFamily(id: string) {
+  const name = templateFamily(id);
+  return (Object.keys(TOP_LEVEL_EFFORT) as TopLevelFamily[]).find(key => TOP_LEVEL_EFFORT[key].match.test(name));
+}
+
+export function topLevelEffort(family: TopLevelFamily, supported?: readonly string[]) {
+  const template = TOP_LEVEL_EFFORT[family];
+  const levels = template.levels.filter(level => !supported || supported.includes(level));
+  if (!levels.length) return undefined;
+  const disable = supported ? supported.includes("none") && template.disable !== "never" : template.disable === "native";
+  return nativeEffortLevels(levels, disable ? "none" : levels[0]);
+}
+
 /** Chat-template thinking controls for a reasoning model: its native effort where the
  * template is known, and an on/off switch where the template can disable thinking. */
 export function chatTemplateThinking(id: string, declaredSwitch?: Record<string, { $var: "thinking.enabled" }>) {

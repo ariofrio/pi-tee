@@ -460,43 +460,78 @@ test("manifest policy transitions are recorded before adoption and contain only 
     await rm(dir, { recursive: true, force: true });
   }
 });
-test("native catalog refresh uses the configured credential, filters non-tool models and cannot create new admitted models", async () => {
-  let catalogRequests = 0;
+test("credentialed refresh replaces bootstrap with tool models; a new ID still needs the exact manifest", { timeout: 30000 }, async () => {
+  const paths: string[] = [];
+  const tasks = ["generate", "tool_calling"];
   const adapter = createPrivatemodeProvider({
     policy: "trust-provider-and-host,code=fixed-private",
+    manifestPolicy: shippedManifestPolicy,
+    recordAdmission: async () => undefined,
     networkFetch: async (input, init) => {
       const request = new Request(input, init);
-      assert.equal(request.url, "https://api.privatemode.ai/v1/models");
-      assert.equal(
-        request.headers.get("authorization"),
-        "Bearer stored-fixture-key",
-      );
-      catalogRequests++;
-      return Response.json({
-        data: [
-          { id: "glm-5.3", tasks: ["generate", "tool_calling"] },
+      paths.push(new URL(request.url).pathname);
+      if (request.url === "https://api.privatemode.ai/v1/models") {
+        assert.equal(request.headers.get("authorization"), "Bearer stored-fixture-key");
+        assert.equal(request.redirect, "error");
+        return Response.json({ data: [
+          { id: "future-chat", tasks: [...tasks, "vision"], context_length: 16384, max_output_length: 2048,
+            baseUrl: "https://wrong.example", headers: { "x-fixture": "wrong" } },
+          { id: "future-latest", tasks },
           { id: "gpt-oss-120b", tasks: ["generate"] },
-          { id: "attacker-model", tasks: ["generate", "tool_calling"] },
-        ],
-      });
+          { id: "tools-only", tasks: ["tool_calling"] },
+        ] });
+      }
+      const doc = { version: "fixture", raw_attestation_doc: "", root_ca: "", mesh_ca: "",
+        manifests: [Buffer.from("{}").toString("base64")], policies: [], attestation_type: [1, 3, 9901, 2, 1] };
+      return Response.json({ AttestationDoc: Buffer.from(JSON.stringify(doc)).toString("base64") });
     },
   });
   await adapter.initializeCatalog();
+  const bootstrap = adapter.provider.getModels();
+  assert.equal(bootstrap.length, 3);
+  const signal = AbortSignal.timeout(25000);
+  await adapter.provider.refreshModels!({ allowNetwork: false, signal, publish: async () => assert.fail("bootstrap isn't a live cache entry") });
+  assert.deepEqual(paths, []);
   await adapter.provider.refreshModels!({
     credential: { type: "api_key", key: "stored-fixture-key" },
-    signal: AbortSignal.timeout(1000),
-    allowNetwork: true,
-    force: true,
-    publish: async (publication) => {
-      publication.update?.();
-      return true;
-    },
+    signal, allowNetwork: true,
+    publish: async (publication) => { publication.update?.(); return true; },
   });
-  assert.equal(catalogRequests, 1);
-  assert.deepEqual(
-    adapter.provider.getModels().map((m) => m.id),
-    ["glm-5.3"],
-  );
+  const models = adapter.provider.getModels();
+  assert.deepEqual(models.map(m => m.id), ["future-chat", "future-latest"]);
+  assert.deepEqual(models[0]!.input, ["text", "image"]);
+  assert.equal(models[0]!.contextWindow, 16384);
+  assert.equal(models[0]!.maxTokens, 2048);
+  assert.equal(models[0]!.baseUrl, "https://api.privatemode.ai/v1");
+  assert.equal(models[0]!.headers, undefined);
+  assert.deepEqual(models[1]!.input, ["text"]);
+  await adapter.provider.refreshModels!({ allowNetwork: true, force: true, signal,
+    publish: async (publication) => { publication.update?.(); return true; } });
+  assert.deepEqual(adapter.provider.getModels(), models);
+  const send = (model: typeof models[number]) => adapter.provider.streamSimple(model,
+    normalizeContext({ messages: [{ role: "user", content: "synthetic prompt", timestamp: 1 }] }),
+    { apiKey: "stored-fixture-key", signal }).result();
+  assert.equal((await send(bootstrap[0]!)).errorMessage, "TEE_MODEL_UNAVAILABLE");
+  adapter.setPolicy("public-builds");
+  assert.deepEqual(adapter.provider.getModels(), []);
+  assert.equal((await send(models[0]!)).stopReason, "error");
+  assert.deepEqual(paths, ["/v1/models"]);
+  adapter.setPolicy("trust-provider-and-host,code=fixed-private");
+  assert.equal((await send(models[0]!)).stopReason, "error");
+  assert.match(formatProviderReport(adapter.getReport()), /TEE_WORKLOAD_PIN_REJECTED/);
+  assert.deepEqual(paths, ["/v1/models", "/privatemode/v1/attest"]);
+});
+
+test("Privatemode limits are bounded and duplicate or unsafe IDs fail closed", () => {
+  const raw = { id: "future", tasks: ["generate", "tool_calling"] };
+  const [fallback, bounded] = privatemodeCatalog({ data: [raw,
+    { ...raw, id: "other", context_window: 4096, max_tokens: 65536 }] });
+  assert.equal(fallback!.contextWindow, 8192);
+  assert.equal(fallback!.maxTokens, 1024);
+  assert.equal(bounded!.maxTokens, 4096);
+  for (const invalid of [raw, { ...raw, id: "bad\nheader" }, { ...raw, id: "other", context_length: -1 }]) {
+    assert.throws(() => privatemodeCatalog({ data: [raw, invalid] }), /TEE_CATALOG_INVALID/);
+  }
 });
 
 test("an unavailable CDN manifest keeps its fixed status class", async () => {
