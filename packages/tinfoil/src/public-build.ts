@@ -14,13 +14,22 @@ export const isReleaseTag = (tag: unknown): tag is string => typeof tag === "str
   /^v(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})\.(0|[1-9][0-9]{0,9})(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(tag);
 
 const parseJson = (bytes: string | Uint8Array): any => JSON.parse(typeof bytes === "string" ? bytes : new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-// Keep only the helper's fixed failure code, never helper output or assertion values.
-function helperRejection(stdout: string) {
-  const code = parseJson(stdout).failure;
-  return new TeeError(typeof code === "string" && /^TEE_[A-Z0-9_]{1,96}$/.test(code) ? code : "TEE_PUBLIC_BUILD_REJECTED");
-}
-
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+// Only fixed helper diagnostics may reach status. Never pass through a
+// parser message, a delivery error's text or a field from the envelope.
+const helperFailures = new Set([
+  "TEE_EVIDENCE_INPUT_REJECTED", "TEE_ENVELOPE_REJECTED", "TEE_CPU_PLATFORM_REJECTED",
+  "TEE_CPU_SIGNATURE_REJECTED", "TEE_CPU_POLICY_REJECTED", "TEE_PLATFORM_REFERENCE_REJECTED",
+  "TEE_PLATFORM_FRESHNESS_REJECTED", "TEE_PUBLIC_BUILD_IDENTITY_REJECTED", "TEE_PUBLIC_BUILD_SIGNATURE_REJECTED",
+  "TEE_PUBLIC_BUILD_BINDING_REJECTED", "TEE_PUBLIC_BUILD_FRESHNESS_REJECTED",
+  "TEE_CVM_BUILD_REJECTED", "TEE_RUNTIME_CONFIG_REJECTED", "TEE_CONTAINER_BUILD_REJECTED",
+]);
+class HelperRejection extends TeeError {
+  constructor(code: unknown) {
+    super(typeof code === "string" && helperFailures.has(code) ? code : "TEE_PUBLIC_BUILD_REJECTED");
+  }
+}
 
 // Process-local, bounded cache: no persistent evidence, credentials or keys.
 // Fresh CPU/GPU/freshness appraisal is never cached. Helper artifacts namespace
@@ -146,14 +155,14 @@ export async function verifyPublicBuildArtifacts(options: {
     if (path) pendingWrites.set(url, bytes);
     return bytes;
   }
-  let input = `{"nonce":${JSON.stringify(nonce)},"allowOutdated":${options.allowOutdated ?? false},"envelope":${raw}}`;
+  const input = `{"nonce":${JSON.stringify(nonce)},"allowOutdated":${options.allowOutdated ?? false},"envelope":${raw}}`;
   async function appraise(input: string, args: string[] = []): Promise<any> {
     signal.throwIfAborted();
     const key = args.length === 1 && ["--cvm-build", "--runtime-config", "--container-reference", "--container-build"].includes(args[0]!) ? `helper:${args[0]}:${sha256(Buffer.from(input))}` : undefined;
     const hit = key && cache?.get(key, 16384);
     if (hit) return parseJson(hit);
     const result = await runPublicBuildHelper(input, args, signal);
-    if (result.code !== 0) throw helperRejection(result.stdout);
+    if (result.code !== 0) throw new HelperRejection(parseJson(result.stdout).failure);
     const value = parseJson(result.stdout);
     if (key) cache?.put(key, Buffer.from(result.stdout));
     return value;
@@ -164,7 +173,9 @@ export async function verifyPublicBuildArtifacts(options: {
     let verified;
     const first = await runPublicBuildHelper(input, mode, signal);
     if (first.code === 0) verified = parseJson(first.stdout);
-    else if (parseJson(first.stdout).failure === "TEE_PLATFORM_CLASSIC_REQUIRED") {
+    else {
+      const failure = parseJson(first.stdout).failure;
+      if (failure !== "TEE_PLATFORM_CLASSIC_REQUIRED") throw new HelperRejection(failure);
       // The helper authenticated the exact v2 release identity. Delivery of its
       // classic companion is untrusted; each candidate still passes the helper.
       const references = parseJson(raw).collateral.filter((item: any) => item.format === "https://tinfoil.sh/collateral/sigstore-platform/v1");
@@ -176,16 +187,21 @@ export async function verifyPublicBuildArtifacts(options: {
       const url = `https://api.github.com/repos/tinfoilsh/cvmimage/attestations/sha256:${digest}?per_page=100`;
       const candidates = parseJson(await get(url, "error"));
       assert(Array.isArray(candidates.attestations) && candidates.attestations.length <= 100);
+      let rejection = new HelperRejection("TEE_PLATFORM_REFERENCE_REJECTED");
       for (const candidate of candidates.attestations) {
         const candidateInput = JSON.stringify({ nonce, allowOutdated: options.allowOutdated ?? false, envelope: parseJson(raw), platformClassic: { digest, bundle: candidate.bundle } });
         const result = await runPublicBuildHelper(candidateInput, mode, signal);
-        if (result.code !== 0) continue;
-        input = candidateInput;
+        if (result.code !== 0) {
+          // An unrelated companion must not mask a later-stage CPU or freshness failure.
+          const code = parseJson(result.stdout).failure;
+          if (code !== "TEE_PLATFORM_REFERENCE_REJECTED") rejection = new HelperRejection(code);
+          continue;
+        }
         verified = parseJson(result.stdout);
         break;
       }
-      assert(verified, "TEE_PLATFORM_REFERENCE_REJECTED");
-    } else throw helperRejection(first.stdout);
+      if (!verified) throw rejection;
+    }
     assert(verified.cpuVerified === true && verified.publicBuildVerified === true && verified.inferenceQualified === false, "TEE_PUBLIC_BUILD_REJECTED");
     assert.equal(verified.repo, repo);
     assert(isReleaseTag(verified.tag));
@@ -216,12 +232,17 @@ export async function verifyPublicBuildArtifacts(options: {
       const candidates = parseJson(cvmAttestationList);
       assert(Array.isArray(candidates.attestations) && candidates.attestations.length <= 100, "TEE_CVM_BUILD_REJECTED");
       let cvm;
+      let rejection: HelperRejection | undefined;
       for (const candidate of candidates.attestations) {
         try {
           cvm = await appraise(JSON.stringify({ tag: cvmTag, manifest: manifest.toString("base64"), bundle: candidate.bundle }), ["--cvm-build"]);
           break;
-        } catch { /* Untrusted discovery may include unrelated build identities. */ }
+        } catch (error) {
+          // Untrusted discovery may include unrelated build identities.
+          if (error instanceof HelperRejection) rejection = error;
+        }
       }
+      if (!cvm && rejection) throw rejection;
       assert(cvm?.cvmBuildVerified === true && cvm.inferenceQualified === false && cvm.repo === "tinfoilsh/cvmimage" && cvm.workflow === "release.yml", "TEE_CVM_BUILD_REJECTED");
       assert(/^[a-f0-9]{40}$/.test(cvm.commit), "TEE_CVM_BUILD_REJECTED");
       return cvm;
@@ -334,6 +355,7 @@ export async function verifyPublicBuildArtifacts(options: {
   } catch (error) {
     cache?.clear();
     signal.throwIfAborted();
+    if (error instanceof HelperRejection) throw error;
     if (error instanceof TeeError && error.code === "TEE_PUBLIC_ARTIFACT_UNAVAILABLE") throw new TeeError(error.code, undefined, error.upstream);
     const rejected = new TeeError("TEE_PUBLIC_BUILD_REJECTED");
     const code = error instanceof TeeError ? error.code : error instanceof assert.AssertionError ? error.message : undefined;

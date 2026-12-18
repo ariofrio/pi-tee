@@ -42,6 +42,8 @@ export async function appraiseRouter(options: { signal: AbortSignal; policy?: Se
     raw, nonce, signal, repo: ROUTER_REPO, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current", role: "router",
   });
   requireCondition(build.repo === ROUTER_REPO && (build.platform === "tdx" || build.platform === "sev-snp"), "TEE_PUBLIC_BUILD_REJECTED");
+  requireCondition(typeof build.machinePolicy === "string" && /^[a-z0-9][a-z0-9-]{0,62}-(prod|dev)$/.test(build.machinePolicy) &&
+    (build.platform === "sev-snp" || build.machinePolicy.endsWith("-prod")), "TEE_CPU_POLICY_REJECTED");
   requireCondition(build.hostLevel === 1 || (build.hostLevel === 2 && policy.host !== "current"), "TEE_CPU_POLICY_REJECTED");
   signal.throwIfAborted();
   const keys = JSON.parse(Buffer.from(envelope.crypto_material, "base64").toString("utf8")).items;
@@ -53,8 +55,8 @@ export async function appraiseRouter(options: { signal: AbortSignal; policy?: Se
     Date.parse(build.codeFreshness) + 7 * 86400000, Date.parse(build.platformFreshness) + 7 * 86400000);
   requireCondition(Number.isSafeInteger(expiresAt) && expiresAt > checkedAt, "TEE_PUBLIC_SESSION_REJECTED");
   const security: RouteSecurity = { ...ROUTER_POTENTIAL, observed: [
-    `${ROUTER_HOST}: ${ROUTER_REPO} ${build.tag} on ${build.platform}, appraised under a fresh nonce with the manufacturer's revocation list and pi-tee's firmware floors. Its release is checked against the public tagged workflow on GitHub-hosted runners.`,
-    ...(build.hostLevel === 2 ? ["Router firmware is below local floors; authenticated publisher minima and production restrictions still passed."] : []),
+    `${ROUTER_HOST}: ${ROUTER_REPO} ${build.tag} on ${build.platform} (machine policy ${build.machinePolicy}, router component H${build.hostLevel}), appraised under a fresh nonce with the manufacturer's revocation list and pi-tee's firmware floors. Its release is checked against the public tagged workflow on GitHub-hosted runners.`,
+    ...(build.hostLevel === 2 ? ["Router firmware is below local floors; authenticated publisher minima and guest restrictions still passed."] : []),
     ...ROUTER_LIMITATIONS,
   ] };
   return { tls: tls.data as string, hpke: hpke.data as string, expiresAt, security };

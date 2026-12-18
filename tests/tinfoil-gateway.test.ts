@@ -86,7 +86,7 @@ test("relay appraisal sends a new nonce without credentials on every dispatch", 
         assert.equal(request.body, null);
         return Response.json({});
       },
-    }), /TEE_PUBLIC_BUILD_REJECTED/);
+    }), /TEE_ENVELOPE_REJECTED/);
   }
   assert.equal(nonces.size, 2);
 });
@@ -137,7 +137,7 @@ test("gateway response substitution cannot expose unauthenticated text", async (
       assert.equal(calls, 1, "Replayed evidence must not authorize further requests.");
       return Response.json(original);
     },
-  }), /TEE_PUBLIC_BUILD_REJECTED/);
+  }), /TEE_ENVELOPE_REJECTED/);
   assert.equal(calls, 1);
   const swapped = structuredClone(original);
   const keys = JSON.parse(Buffer.from(swapped.crypto_material, "base64").toString());
@@ -147,7 +147,7 @@ test("gateway response substitution cannot expose unauthenticated text", async (
   await assert.rejects(verifyPublicBuildArtifacts({
     raw: JSON.stringify(swapped), nonce: original.challenge.nonce, repo: "tinfoilsh/confidential-glm5-3-nvfp4", signal: AbortSignal.timeout(30000),
     evidenceFetch: async () => { assert.fail("Swapped CPU-bound keys must not authorize artifact discovery."); },
-  }), /TEE_PUBLIC_BUILD_REJECTED/);
+  }), /TEE_ENVELOPE_REJECTED/);
 });
 
 test("gateway status discloses frame completeness and same-worker replay limits", () => {

@@ -128,11 +128,10 @@ test("Privatemode ratings use credentialed live discovery, not the snapshot; no 
   assert.equal(missing.rows.length, 0);
 });
 
-test("the Tinfoil helper's fixed inner code survives the public-build boundary", async () => {
+test("the Tinfoil helper's allowlisted envelope rejection reaches ratings directly", async () => {
   await assert.rejects(verifyPublicBuildArtifacts({ raw: "{}", nonce: "0".repeat(64), repo: "test/example",
     signal: AbortSignal.timeout(15000), evidenceFetch: async () => { throw Error(); } }),
-  (error: unknown) => error instanceof TeeError && error.code === "TEE_PUBLIC_BUILD_REJECTED" &&
-    error.cause instanceof TeeError && /^TEE_/.test(error.cause.code));
+  (error: unknown) => error instanceof TeeError && error.code === "TEE_ENVELOPE_REJECTED" && error.cause === undefined);
 });
 
 for (const host of ["kdsintf.amd.com", "api.chutes.ai"]) {

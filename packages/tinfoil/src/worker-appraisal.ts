@@ -68,6 +68,7 @@ export async function appraiseWorker(options: {
   try {
     const build = await (options.verifyArtifacts ?? verifyPublicBuildArtifacts)({ raw, nonce, signal, repo, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current" });
     requireCondition(build.repo === repo && (build.platform === "tdx" || build.platform === "sev-snp"), "TEE_PUBLIC_BUILD_REJECTED");
+    requireCondition(typeof build.machinePolicy === "string" && build.machinePolicy.endsWith("-prod"), "TEE_CPU_POLICY_REJECTED");
     requireCondition(build.hostLevel === 1 || (build.hostLevel === 2 && policy.host !== "current"), "TEE_CPU_POLICY_REJECTED");
     // Report-only and never awaited: criteria come from a guest source this
     // process already verified, or one that finishes during GPU appraisal;

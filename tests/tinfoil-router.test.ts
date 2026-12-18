@@ -4,7 +4,7 @@ import { Identity } from "ehbp";
 import { CipherSuite, KDF_HKDF_SHA256, AEAD_AES_256_GCM } from "hpke";
 import { KEM_DHKEM_X25519_HKDF_SHA256 } from "@panva/hpke-noble";
 import { normalizeContext } from "@earendil-works/pi-ai/compat";
-import { parsePolicy, formatProviderReport, TeeError } from "../packages/core/src/index.js";
+import { assessRoute, parsePolicy, formatProviderReport, TeeError } from "../packages/core/src/index.js";
 import { createTinfoilProvider } from "../packages/tinfoil/src/index.js";
 import { appraiseRouter, openRatedRouterTransport, ROUTER_REPO, type RouterSeams } from "../packages/tinfoil/src/router.js";
 import { verifyPublicBuildArtifacts } from "../packages/tinfoil/src/public-build.js";
@@ -21,7 +21,7 @@ async function open(router: Identity, request: Request) {
 
 // Serves a synthetic envelope under each fresh nonce; the verifier seam stands in
 // for the bundled helper and records what the route asked it to authenticate.
-async function seams(overrides: { repo?: string; hostLevel?: number } = {}) {
+async function seams(overrides: { repo?: string; hostLevel?: number; machinePolicy?: string } = {}) {
   const router = await Identity.generate();
   const nonces: string[] = [];
   const verified: Parameters<typeof verifyPublicBuildArtifacts>[0][] = [];
@@ -41,7 +41,7 @@ async function seams(overrides: { repo?: string; hostLevel?: number } = {}) {
     verifyArtifacts: (async (options: Parameters<typeof verifyPublicBuildArtifacts>[0]) => {
       verified.push(options);
       const now = new Date().toISOString();
-      return { repo: overrides.repo ?? ROUTER_REPO, platform: "sev-snp", hostLevel: overrides.hostLevel ?? 2, tag: "v0.0.155", codeFreshness: now, platformFreshness: now };
+      return { repo: overrides.repo ?? ROUTER_REPO, platform: "sev-snp", machinePolicy: overrides.machinePolicy ?? "amd-genoa-prod", hostLevel: overrides.hostLevel ?? 2, tag: "v0.0.155", codeFreshness: now, platformFreshness: now };
     }) as unknown as typeof verifyPublicBuildArtifacts,
   };
   return { router, nonces, verified, deps };
@@ -56,11 +56,24 @@ test("router appraisal uses a fresh nonce per dispatch and admits only the route
   assert.ok(nonces.every(nonce => /^[a-f0-9]{64}$/.test(nonce)));
   assert.deepEqual(verified.map(v => [v.nonce, v.repo, v.role, v.allowOutdated]), nonces.map(nonce => [nonce, ROUTER_REPO, "router", true]));
   assert.equal(first.tls, tls);
+  assert.match(first.security.observed.join(" "), /amd-genoa-prod/);
   assert.ok(first.expiresAt > Date.now() && first.expiresAt <= Date.now() + 60000);
 
-  for (const [overrides, chosen] of [[{ repo: "tinfoilsh/confidential-gemma4-31b" }, policy], [{ hostLevel: 3 }, policy], [{ hostLevel: 2 }, parsePolicy("trust-provider-and-host,host=current")]] as const) {
+  for (const [overrides, chosen] of [[{ repo: "tinfoilsh/confidential-gemma4-31b" }, policy], [{ hostLevel: 3 }, policy], [{ machinePolicy: "bad\nlabel-dev" }, policy], [{ hostLevel: 2 }, parsePolicy("trust-provider-and-host,host=current")]] as const) {
     const rejected = await seams(overrides);
     await assert.rejects(appraiseRouter({ signal: AbortSignal.timeout(10000), policy: chosen, ...rejected.deps }), /TEE_/);
+  }
+});
+
+test("dev-labelled router component at H2 never raises the route above H3", async () => {
+  const { deps } = await seams({ machinePolicy: "amd-genoa-dev" });
+  const { security } = await appraiseRouter({ signal: AbortSignal.timeout(10000), policy, ...deps });
+  assert.match(security.observed.join(" "), /amd-genoa-dev/);
+  assert.match(security.observed.join(" "), /H2.*below local floors/);
+  assert.equal(assessRoute(policy, security).accepted, true);
+  for (const other of ["public-builds,egress=any", "public-builds-trust-host,egress=any", "trust-provider",
+    "trust-provider-and-host,host=outdated-firmware", "trust-provider-and-host,code=fixed-private"]) {
+    assert.equal(assessRoute(parsePolicy(other), security).accepted, false, other);
   }
 });
 
@@ -91,7 +104,7 @@ test("router dispatch is sealed to the attested key and never resent", async () 
 });
 
 test("the router route sends once through the provider without the Tinfoil SDK", async () => {
-  const { router, nonces, deps } = await seams();
+  const { router, nonces, deps } = await seams({ machinePolicy: "amd-genoa-dev" });
   const attempts: string[] = [];
   const integration = createTinfoilProvider({ policy: "trust-provider-and-host", route: "router", router: { ...deps, wireFetch: async (input, init) => {
     const request = new Request(input, init);
@@ -107,12 +120,16 @@ test("the router route sends once through the provider without the Tinfoil SDK",
   assert.equal(result.stopReason, "error");
   assert.deepEqual(attempts, ["Bearer synthetic-key"]);
   assert.equal(nonces.length, 1);
-  assert.match(formatProviderReport(integration.getReport()), /without a resend/);
+  const status = formatProviderReport(integration.getReport());
+  assert.match(status, /without a resend/);
+  assert.match(status, /tinfoil-router: A3 H3 G3 X3[\s\S]*amd-genoa-dev/);
 });
 
 test("router evidence, dispatch and connection failures report a fixed cause, never the provider's text", async () => {
   const catalogFetch = async () => Response.json({ data: [{ id: "gpt-oss-120b", name: "Synthetic router", type: "chat", tool_calling: true, endpoints: ["/v1/chat/completions"], context_window: 8192, max_tokens: 1024, pricing: { inputTokenPricePer1M: 1, outputTokenPricePer1M: 1 } }] });
   const cases: [string, (deps: RouterSeams) => RouterSeams, string, RegExp][] = [
+    ["helper", deps => ({ evidenceFetch: deps.evidenceFetch, wireFetch: async () => assert.fail("unverified router") }),
+      "TEE_POLICY_ROUTE_REJECTED", /Choice: TEE_ENVELOPE_REJECTED/],
     ["evidence", deps => ({ ...deps, evidenceFetch: async () => new Response("overloaded: synthetic cause prompt", { status: 503 }) }),
       "TEE_POLICY_ROUTE_REJECTED", /TEE_ATTESTATION_REJECTED \(upstream: HTTP 503 upstream unavailable\)[\s\S]*Request result: TEE_POLICY_ROUTE_REJECTED \(upstream: HTTP 503 upstream unavailable\)/],
     ["dispatch", deps => ({ ...deps, wireFetch: async () => new Response("slow down: synthetic cause prompt", { status: 429 }) }),

@@ -18,7 +18,7 @@ test("unchecked GPUs skip verifier delivery; helper host floors still gate H2", 
       verifyArtifacts: async options => {
         helperCalls++; assert.equal(options.allowOutdated, !current);
         // External authenticated helper seam: deliberately return H2 even when disallowed.
-        return { repo: options.repo, platform: "sev-snp", hostLevel: 2, runtimeConfig: { gpus: 8, configDigest: "config" }, containerBuild: { imageDigest: "image" },
+        return { repo: options.repo, platform: "sev-snp", machinePolicy: "amd-genoa-prod", hostLevel: 2, runtimeConfig: { gpus: 8, configDigest: "config" }, containerBuild: { imageDigest: "image" },
           codeFreshness: new Date().toISOString(), platformFreshness: new Date().toISOString(), digest: "workload", platformDigest: "platform", cvmManifestDigest: "manifest" } as any;
       },
     });
@@ -39,9 +39,24 @@ function gpuWorker(items: (nonce: string) => unknown[]) {
   return fetch;
 }
 const gpuItem = (nonce: string, index: number) => ({ id: `gpu${index}`, kind: "gpu", vendor: "nvidia", format: "https://tinfoil.sh/format/nvidia-gpu-evidence/v1", evidence: { arch: "BLACKWELL", nonce, evidence: "AA==" } });
-const build = (repo: string, gpus: number) => ({ repo, platform: "tdx", hostLevel: 1, runtimeConfig: { gpus, configDigest: "config" }, containerBuild: { imageDigest: "image" },
+const build = (repo: string, gpus: number) => ({ repo, platform: "tdx", machinePolicy: "tdx-test-prod", hostLevel: 1, runtimeConfig: { gpus, configDigest: "config" }, containerBuild: { imageDigest: "image" },
   codeFreshness: new Date().toISOString(), platformFreshness: new Date().toISOString(), digest: "workload", platformDigest: "platform", cvmManifestDigest: "manifest" } as any);
 const host = "test-inf1.tinfoil.containers.tinfoil.dev";
+
+test("direct and gateway workers never request router mode or admit its development policy", async () => {
+  for (const attestationRelay of [undefined, "inference-gateway.tinfoil.sh"] as const) {
+    let calls = 0;
+    await assert.rejects(appraiseWorker({ model: "glm-5-3", host, attestationRelay, signal: AbortSignal.timeout(5000),
+      policy: parsePolicy("trust-provider-and-host"), evidenceFetch: gpuWorker(() => []),
+      verifyArtifacts: async options => {
+        calls++;
+        assert.equal(options.role, undefined);
+        return { ...build(options.repo, 1), platform: "sev-snp", machinePolicy: "amd-genoa-dev", hostLevel: 2 };
+      },
+    }), /TEE_CPU_POLICY_REJECTED/);
+    assert.equal(calls, 1);
+  }
+});
 
 test("the local GPU verifier runs alongside the build chain, whose authenticated GPU count still gates its verdict", async () => {
   const events: string[] = [];

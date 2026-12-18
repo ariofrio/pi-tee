@@ -21,7 +21,7 @@ test("malformed public CPU evidence cannot reach artifact discovery, GPU apprais
       assert.equal(options?.body, undefined);
       return Response.json({});
     },
-  }), /TEE_PUBLIC_BUILD_REJECTED/);
+  }), /TEE_ENVELOPE_REJECTED/);
   assert.equal(metadataRequests, 1);
 });
 

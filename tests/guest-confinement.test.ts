@@ -229,7 +229,7 @@ const workerFetch: typeof globalThis.fetch = async () => Response.json({ device_
   { id: "tls", format: "https://tinfoil.sh/key/spki-fp-sha256/v1", data: "a".repeat(64) },
   { id: "hpke", format: "https://tinfoil.sh/key/x25519-hpke/v1", data: "b".repeat(64) },
 ] })).toString("base64") });
-const build = (repo: string, extra: Record<string, unknown>) => ({ repo, platform: "tdx", hostLevel: 1, runtimeConfig: { gpus: 1, configDigest: "config", profile: CONFINEMENT_PROFILE },
+const build = (repo: string, extra: Record<string, unknown>) => ({ repo, platform: "tdx", machinePolicy: "tdx-test-prod", hostLevel: 1, runtimeConfig: { gpus: 1, configDigest: "config", profile: CONFINEMENT_PROFILE },
   containerBuild: { imageDigest: "image" }, codeFreshness: new Date().toISOString(), platformFreshness: new Date().toISOString(),
   digest: "workload", platformDigest: "platform", cvmManifestDigest: "manifest", ...extra } as any);
 

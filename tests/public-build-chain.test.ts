@@ -61,7 +61,7 @@ test("the artifact chain rejects substituted delivery bytes using the WebAssembl
         const second = await verifyPublicBuildArtifacts(options);
         assert.equal(second.codeStatementDigest, first.codeStatementDigest);
         assert.equal(requests.length, 0, "A warm artifact chain must not re-download immutable bytes or discovery metadata.");
-        await assert.rejects(verifyPublicBuildArtifacts({ ...options, nonce: "a".repeat(64) }), /TEE_PUBLIC_BUILD_REJECTED/);
+        await assert.rejects(verifyPublicBuildArtifacts({ ...options, nonce: "a".repeat(64) }), /TEE_ENVELOPE_REJECTED/);
         assert.equal(requests.length, 0, "A warm artifact cache cannot bypass the fresh CPU nonce check.");
       }
       return first;
