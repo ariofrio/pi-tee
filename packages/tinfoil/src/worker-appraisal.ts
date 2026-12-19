@@ -19,7 +19,7 @@ function requireCondition(ok: unknown, code: string): asserts ok { if (!ok) thro
  * quote-bound endpoint keys only after all of it passes.
  */
 export async function appraiseWorker(options: {
-  model: PublicModel; host: string; claimedTag?: string; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch; nvidiaCollateralOrigin?: string;
+  model: PublicModel; host: string; claimedTag?: string; expectedV3?: boolean; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch; nvidiaCollateralOrigin?: string;
   policy?: SecurityPolicy;
   /** External authenticated verifier seam; production uses the bundled helper. */
   verifyArtifacts?: typeof verifyPublicBuildArtifacts;
@@ -62,6 +62,7 @@ export async function appraiseWorker(options: {
   }
   try {
     const v3 = envelope?.collateral_format === "https://tinfoil.sh/predicate/attestation-collaterals/v3";
+    requireCondition(options.expectedV3 === undefined || options.expectedV3 === v3, "TEE_ENVELOPE_REJECTED");
     requireCondition(v3 || (repo !== INFERENCE_REPO && !(options.attestationRelay && options.model === "gemma4-31b")), "TEE_ENVELOPE_REJECTED");
     if (v3 && policy.verifier === "nras") throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     const request = { raw, nonce, signal, repo, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current" };

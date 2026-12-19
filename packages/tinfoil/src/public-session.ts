@@ -92,14 +92,15 @@ export async function selectPublicWorker(model: PublicModel, signal: AbortSignal
       `Reused the appraisal checked at ${checkedAt} (appraisal=reuse): this request sent no fresh challenge and rechecked no CPU, GPU, revocation, key or freshness evidence.`] } };
     return { host: stored.host, keys, settle: lease(stored) };
   }
-  let claimedTag: string | undefined;
+  let claimedTag: string | undefined, expectedV3: boolean | undefined;
   const discover = deps.discover ?? (async (model: PublicModel, signal: AbortSignal) => {
     const workers = await discoverTinfoilWorkers({ model, repository: PUBLIC_MODELS[model], signal });
     claimedTag = workers[0]?.claimedTag;
+    expectedV3 = workers[0]?.project !== undefined;
     return workers.map(candidate => candidate.host);
   });
   const reachable = deps.reachable ?? reachableHosts;
-  const appraise = deps.appraise ?? ((model: PublicModel, host: string, signal: AbortSignal) => appraiseWorker({ model, host, claimedTag, signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]), policy }));
+  const appraise = deps.appraise ?? ((model: PublicModel, host: string, signal: AbortSignal) => appraiseWorker({ model, host, claimedTag, expectedV3, signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]), policy }));
   const candidates = await reachable(await discover(model, signal), signal);
   signal.throwIfAborted();
   for (let index = candidates.length - 1; index > 0; index--) {

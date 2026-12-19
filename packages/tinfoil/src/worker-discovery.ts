@@ -10,7 +10,7 @@ const deliveryUrls = [
 /** Untrusted discovery only. The selected worker still needs fresh hardware/build/key appraisal. */
 export async function discoverTinfoilWorkers(options: {
   model: string; repository: string; signal: AbortSignal; fetch?: typeof globalThis.fetch;
-}): Promise<{ host: string; claimedTag: string }[]> {
+}): Promise<{ host: string; claimedTag: string; project?: string }[]> {
   const { model, repository, signal } = options;
   if (!/^[a-z0-9-]{1,100}$/.test(model) || !/^tinfoilsh\/[a-z0-9-]{1,150}$/.test(repository)) throw new TeeError("TEE_REQUEST_REJECTED");
   for (const url of deliveryUrls) {
@@ -28,7 +28,7 @@ export async function discoverTinfoilWorkers(options: {
       if (!hosts.length || hosts.length > 128 || hosts.some(host => !WORKER_HOST.test(host) || host.length > 253)) continue;
       signal.throwIfAborted();
       // Ignore delivery-supplied measurements and keys: they cannot authorize inference.
-      return hosts.map(host => ({ host, claimedTag }));
+      return hosts.map(host => ({ host, claimedTag, ...(entry.repo === "" ? { project: `tinfoil-inference/${model}` } : {}) }));
     } catch { signal.throwIfAborted(); }
   }
   throw new TeeError("TEE_WORKER_DISCOVERY_UNAVAILABLE");

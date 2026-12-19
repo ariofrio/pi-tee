@@ -68,6 +68,17 @@ test("native gateway dispatch rejects malformed v3 evidence before sending crede
   } finally { globalThis.fetch = original; }
 });
 
+test("a v3 project cannot silently change to a legacy release path", async () => {
+  let classic = 0;
+  const candidate = { model: "glm-5-3" as const, host, expectedV3: true, signal: AbortSignal.timeout(30000),
+    evidenceFetch: async () => Response.json({ collateral_format: "https://tinfoil.sh/predicate/attestation-collaterals/v2" }),
+    verifyArtifacts: async () => { classic++; throw new Error("legacy helper should not run"); } };
+  for (const attestationRelay of [undefined, "inference-gateway.tinfoil.sh"] as const) {
+    await assert.rejects(appraiseWorker({ ...candidate, attestationRelay }), /TEE_ENVELOPE_REJECTED/);
+  }
+  assert.equal(classic, 0);
+});
+
 test("malformed v3 envelope cannot start artifact delivery or release endpoint keys", async () => {
   let requests = 0;
   await assert.rejects(appraiseWorker({ model: "gpt-oss-120b", host, signal: AbortSignal.timeout(30000),

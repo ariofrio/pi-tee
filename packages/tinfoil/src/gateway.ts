@@ -25,6 +25,10 @@ function gatewayModel(model: string): model is typeof GATEWAY_MODELS[number] {
 
 /** Untrusted hints only; the local public release authority never comes from this catalog. */
 export async function discoverGatewayWorkers(model: string, signal: AbortSignal, fetch = globalThis.fetch): Promise<string[]> {
+  return (await gatewayCandidates(model, signal, fetch)).hosts;
+}
+
+async function gatewayCandidates(model: string, signal: AbortSignal, fetch = globalThis.fetch) {
   if (!gatewayModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
   const bound = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
   try {
@@ -33,19 +37,24 @@ export async function discoverGatewayWorkers(model: string, signal: AbortSignal,
     const entry = record(catalog[model]);
     if (!workerProject(entry, model, PUBLIC_MODELS[model]) || !Array.isArray(entry.hosts) || !entry.hosts.length || entry.hosts.length > 128 ||
         entry.hosts.some(host => typeof host !== "string" || host.length > 253 || !WORKER_HOST.test(host))) throw new TeeError("TEE_WORKER_DISCOVERY_UNAVAILABLE");
-    return [...new Set(entry.hosts as string[])];
+    return { hosts: [...new Set(entry.hosts as string[])], v3: entry.repo === "" };
   } catch (error) { signal.throwIfAborted(); throw new TeeError("TEE_WORKER_DISCOVERY_UNAVAILABLE", undefined, error instanceof TeeError ? error.upstream : undefined); }
 }
 
 export async function openRatedGatewayTransport(signal: AbortSignal, model: string, policy: SecurityPolicy,
-  appraise = (model: PublicModel, host: string, signal: AbortSignal) => appraiseWorker({ model, host,
+  appraise = (model: PublicModel, host: string, signal: AbortSignal, expectedV3: boolean) => appraiseWorker({ model, host, expectedV3,
     signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]), policy, attestationRelay: "inference-gateway.tinfoil.sh" }),
 ) {
   if (!gatewayModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
+  let expectedV3 = false;
   const { host, keys, settle } = await selectPublicWorker(model, signal, {
-    discover: (model, signal) => discoverGatewayWorkers(model, signal),
+    discover: async (model, signal) => {
+      const candidates = await gatewayCandidates(model, signal);
+      expectedV3 = candidates.v3;
+      return candidates.hosts;
+    },
     reachable: async hosts => hosts,
-    appraise,
+    appraise: (model, host, signal) => appraise(model, host, signal, expectedV3),
   }, policy, "tinfoil-gateway").catch(error => {
     if (error instanceof RouteRejection) throw new RouteRejection({ ...error.security, route: "tinfoil-gateway" });
     throw error;

@@ -20,6 +20,7 @@ These are dated observations and source investigations. A passing run qualifies 
 
 | Record / receipts | Observation date / scope | Limits |
 | --- | --- | --- |
+| [V3 worker verification](tinfoil/2026-12-19-v3-worker.md) | 2026-12-18–19; 71 chat/safety replays and nine fresh CPU/software appraisals through the v3 WASM helper | Registry receipts are vetoes, not config authority. NVIDIA exit 503 on the two fresh GPU checks. No v3 production admission or inference; classic qualifications do not transfer. |
 | [Workload investigation](tinfoil/workload.md), [measurement metadata](tinfoil/tinfoil-workload-evidence.json), [build inputs](tinfoil/tinfoil-build-inputs.json) | 2026-10-07; Gemma deployment, guest build, RTMR calculation, Nix input inventory and OCI trace | Public-publisher attribution, not independent image rebuild or complete runtime inventory. Original native/OrbStack setup is historical. |
 | [Public-build metadata](tinfoil/public-build-evidence.json), [probe and checks](../../tools/tinfoil-public-build/README.md) | 2026-10-07; CPU/release/guest/OCI chain | Sanitized digests/claims; no raw quote or key. The record's `commit` is the workload publisher commit, not the client test commit. GPU and inference are separately qualified. |
 | [Public-profile validation metadata](tinfoil/public-profile-validation.json) | 2026-10-07; original Gemma production-enablement/setup scope | Retains native-helper/container facts and verdicts; it does not describe present WASM setup or independently qualify later policy changes. |
