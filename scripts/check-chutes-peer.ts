@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,11 +6,11 @@ import { pathToFileURL } from "node:url";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 import { createE2eeRequest, decryptE2eeStream } from "../packages/chutes/src/crypto.js";
 import { acceptRequest, serverStream } from "../tests/chutes-crypto-fixture.js";
+import { COMMIT, fetchPeerFile } from "./chutes-peer-download.js";
 
 // Chutes' own browser test client is the conformance peer. The repository carries no
 // license, so its artifacts are fetched by commit and hash rather than vendored.
 // The glue runs with this process's full privileges: review the code before changing a pin.
-const COMMIT = "0e3543180543c0c22637efb47a243d169ff0ab24";
 const ARTIFACTS = {
   "chutes_e2ee_wasm.js": "98e68ccc42446e2a7051ecaa919e8d57a21c530cbf7e403af782a7864e404ad0",
   "chutes_e2ee_wasm_bg.wasm": "d1d9980cc56793cbb9c974c518c59601bac302e5cf6883c3d9a209db4c7de5c0",
@@ -27,11 +26,7 @@ type Peer = {
 async function loadPeer(): Promise<Peer> {
   const signal = AbortSignal.timeout(60000);
   const files = Object.fromEntries(await Promise.all(Object.entries(ARTIFACTS).map(async ([name, digest]) => {
-    const response = await fetch(`https://raw.githubusercontent.com/chutesai/e2ee-test/${COMMIT}/src/wasm/${name}`, { signal, redirect: "error" });
-    assert.ok(response.ok, `${name}: HTTP ${response.status}`);
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    assert.equal(createHash("sha256").update(bytes).digest("hex"), digest, `${name} does not match its pin`);
-    return [name, bytes] as const;
+    return [name, await fetchPeerFile(name, digest, signal)] as const;
   })));
   const dir = await mkdtemp(join(tmpdir(), "pi-tee-chutes-peer-"));
   try {
