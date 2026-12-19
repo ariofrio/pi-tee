@@ -4,6 +4,8 @@
 
 ### Added
 
+- Tinfoil direct and gateway discovery and offline [v3 worker verification](tools/tinfoil-v3/README.md), including tool-capable Safeguard. Verify a complete released config independently of registry approval, the deployed engine, hardware-bound keys and IGVM launch. V3 dispatch stays off pending GPU integration, live qualification and independent review. A weaker direct session no longer suppresses appraisal of a potentially stronger gateway.
+
 - [Live ratings JSON](docs/reference/ratings.md) samples every live catalog ID and registered route without inference. The report distinguishes verified default-policy admission from weaker approvals, unsupported models and failed appraisals. A 429 without a usable retry delay stops calls to the affected AMD KDS or Chutes API host for the rest of the scan. Synthetic tests cover discovery, disposal without dispatch, policy and session checks, failure redaction and rate limits.
 - Four separate Pi extensions: NEAR AI, Tinfoil, Chutes and Privatemode, with native API-key login, discovery, tools, reasoning, usage and cancellation. Packages remain unpublished. [Provider guide](docs/providers.md).
 - Tinfoil public direct workers for Gemma 4 31B, DeepSeek V4.1 Flash and GLM-5.3, plus a DeepSeek/GLM billing-relay fallback. Fresh public release/runtime/key, CPU and serving-GPU checks precede inference; direct is preferred. [Serving contract](docs/contracts/tinfoil-public-builds.md).

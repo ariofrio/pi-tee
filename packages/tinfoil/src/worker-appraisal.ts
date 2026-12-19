@@ -5,14 +5,9 @@ import { verifyPublicBuildArtifacts } from "./public-build.js";
 import { assessGuestConfinement, guestSourceNow, type loadGuestSource } from "./guest-confinement.js";
 export { CERTIFICATE_CHAINS, REQUIRED_CLAIMS } from "pi-tee-core";
 
-/** Models admitted under public builds and the one publisher repository for each. */
-export const PUBLIC_MODELS = Object.freeze({
-  "gemma4-31b": "tinfoilsh/confidential-gemma4-31b",
-  "deepseek-v4-1-flash": "tinfoilsh/confidential-deepseek-v4-1-flash",
-  "glm-5-3": "tinfoilsh/confidential-glm5-3-nvfp4",
-});
-export type PublicModel = keyof typeof PUBLIC_MODELS;
-export const WORKER_HOST = /^[a-z0-9-]+-inf[0-9]+(?:-[0-9]+)?\.tinfoil\.containers\.tinfoil\.dev$/;
+import { INFERENCE_REPO, PUBLIC_MODELS, WORKER_HOST, type PublicModel } from "./worker-profile.js";
+import { verifyV3Artifacts } from "./v3-artifacts.js";
+export { PUBLIC_MODELS, WORKER_HOST, type PublicModel };
 
 const MAX_EARLY_GPUS = Math.max(...Object.values(GPU_POLICIES).map(rule => rule.maxGpus));
 
@@ -24,7 +19,7 @@ function requireCondition(ok: unknown, code: string): asserts ok { if (!ok) thro
  * quote-bound endpoint keys only after all of it passes.
  */
 export async function appraiseWorker(options: {
-  model: PublicModel; host: string; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch; nvidiaCollateralOrigin?: string;
+  model: PublicModel; host: string; claimedTag?: string; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch; nvidiaCollateralOrigin?: string;
   policy?: SecurityPolicy;
   /** External authenticated verifier seam; production uses the bundled helper. */
   verifyArtifacts?: typeof verifyPublicBuildArtifacts;
@@ -66,14 +61,19 @@ export async function appraiseWorker(options: {
     }
   }
   try {
-    const build = await (options.verifyArtifacts ?? verifyPublicBuildArtifacts)({ raw, nonce, signal, repo, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current" });
-    requireCondition(build.repo === repo && (build.platform === "tdx" || build.platform === "sev-snp"), "TEE_PUBLIC_BUILD_REJECTED");
+    const v3 = envelope?.collateral_format === "https://tinfoil.sh/predicate/attestation-collaterals/v3";
+    requireCondition(v3 || (repo !== INFERENCE_REPO && !(options.attestationRelay && options.model === "gemma4-31b")), "TEE_ENVELOPE_REJECTED");
+    if (v3 && policy.verifier === "nras") throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
+    const request = { raw, nonce, signal, repo, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current" };
+    const build = v3 ? await verifyV3Artifacts({ ...request, model: options.model, claimedTag: options.claimedTag })
+      : await (options.verifyArtifacts ?? verifyPublicBuildArtifacts)(request);
+    requireCondition(build.repo === (v3 ? INFERENCE_REPO : repo) && (build.platform === "tdx" || build.platform === "sev-snp"), "TEE_PUBLIC_BUILD_REJECTED");
     requireCondition(typeof build.machinePolicy === "string" && build.machinePolicy.endsWith("-prod"), "TEE_CPU_POLICY_REJECTED");
     requireCondition(build.hostLevel === 1 || (build.hostLevel === 2 && policy.host !== "current"), "TEE_CPU_POLICY_REJECTED");
     // Report-only and never awaited: criteria come from a guest source this
     // process already verified, or one that finishes during GPU appraisal;
     // otherwise they are unknown and the lookup completes in the background.
-    const guestSource = () => typeof build.cvmCommit === "string" && /^[a-f0-9]{40}$/.test(build.cvmCommit)
+    const guestSource = () => !v3 && typeof build.cvmCommit === "string" && /^[a-f0-9]{40}$/.test(build.cvmCommit)
       ? guestSourceNow({ commit: build.cvmCommit, fetch: options.evidenceFetch, load: options.loadGuestSource }) : undefined;
     guestSource();
 
@@ -92,18 +92,21 @@ export async function appraiseWorker(options: {
         await (pending ?? verifyGpus({ evidence, nonce, signal, collateralOrigin: options.nvidiaCollateralOrigin }));
       rating = rateGpuAppraisal(GPU_POLICIES, checked, evidence, nonce, count, { cpuFresh: true, completeCoverage: true, cpuHash: true });
     }
-    const isolationCriteria = assessGuestConfinement({ blobs: guestSource(), profile: build.runtimeConfig.profile });
+    const isolationCriteria = v3 ? undefined : assessGuestConfinement({ blobs: guestSource(), profile: build.runtimeConfig.profile });
     signal.throwIfAborted();
     const keys = JSON.parse(Buffer.from(envelope.crypto_material, "base64").toString("utf8")).items;
     const tls = keys.find((k: { id: string; format: string }) => k.id === "tls" && k.format === "https://tinfoil.sh/key/spki-fp-sha256/v1");
     const hpke = keys.find((k: { id: string; format: string }) => k.id === "hpke" && k.format === "https://tinfoil.sh/key/x25519-hpke/v1");
     requireCondition(/^[a-f0-9]{64}$/.test(tls?.data ?? "") && /^[a-f0-9]{64}$/.test(hpke?.data ?? ""), "TEE_ATTESTATION_REJECTED");
     const checkedAt = Date.now();
-    // A slow appraisal cannot renew its original challenge or either release
+    // A slow appraisal cannot renew its original challenge or any release
     // witness. Handoff and TLS setup recheck this minimum before transmitting.
     const expiresAt = Math.min(checkedAt + 60000, challengeAt + 300000,
-      Date.parse(build.codeFreshness) + 7 * 86400000, Date.parse(build.platformFreshness) + 7 * 86400000);
+      v3 ? Date.parse(build.expiresAt) : Math.min(Date.parse(build.codeFreshness), Date.parse(build.platformFreshness)) + 7 * 86400000);
     requireCondition(Number.isSafeInteger(expiresAt) && expiresAt > checkedAt, "TEE_PUBLIC_SESSION_REJECTED");
+    // This is a release gate, not a policy toggle. No path (including
+    // gpu=unchecked) may dispatch before GPU integration and independent review.
+    if (v3) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     return { tls: tls.data, hpke: hpke.data, security: {
       route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: build.hostLevel, gpu: rating.gpu, egress: 2, build: 3, review: 3, isolationCriteria,
       observed: [options.host, `${build.platform}; ${count} GPUs declared by the authenticated release.`, ...rating.observed,

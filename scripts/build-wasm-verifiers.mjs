@@ -46,20 +46,20 @@ async function source(name) {
 
 // The Go verifiers as WASI commands. in-toto's Unix-only
 // writability check is replaced in the vendored copy; verification never writes.
-function goEnvironment() {
-  return { ...baseEnv, GOTOOLCHAIN: lock.go, GOFLAGS: "", CGO_ENABLED: "0", GOPATH: resolve(root, "gopath"), GOCACHE: resolve(root, "gocache") };
+function goEnvironment(name) {
+  return { ...baseEnv, GOTOOLCHAIN: name === "tinfoil-v3" ? "go1.27.5" : lock.go, GOFLAGS: "", CGO_ENABLED: "0", GOPATH: resolve(root, "gopath"), GOCACHE: resolve(root, "gocache") };
 }
 async function buildGoHelper() {
   return buildModule("tinfoil-public-build", "trusted_root.json", "go-source");
 }
 async function buildModule(name, asset, directory = name + "-source") {
   const source = resolve(root, directory);
-  const goEnv = goEnvironment();
+  const goEnv = goEnvironment(name);
   await rm(source, { recursive: true, force: true });
   await mkdir(source, { recursive: true });
   const helper = resolve("tools", name);
   for (const file of await readdir(helper)) {
-    if ((file.endsWith(".go") && !file.endsWith("_test.go")) || ["go.mod", "go.sum", asset].includes(file)) await copyFile(resolve(helper, file), resolve(source, file));
+    if ((file.endsWith(".go") && !file.endsWith("_test.go")) || ["go.mod", "go.sum", ...[asset].flat()].includes(file)) await copyFile(resolve(helper, file), resolve(source, file));
   }
   run("go", ["mod", "vendor"], source, goEnv);
   if (name !== "snp-report-verifier") {
@@ -78,12 +78,12 @@ async function buildStandalone(name, asset, destination, licenseName) {
   await mkdir(destination, { recursive: true });
   await writeFile(resolve(destination, name + ".wasm.gz"), gzipSync(bytes, { level: 9 }));
   const notices = [];
-  await goNotices(source, async (title, path) => { notices.push(`==== ${title} ====\n\n${(await readFile(path, "utf8")).trim()}\n`); });
+  await goNotices(source, name, async (title, path) => { notices.push(`==== ${title} ====\n\n${(await readFile(path, "utf8")).trim()}\n`); });
   await writeFile(resolve(destination, licenseName), notices.join("\n"));
   return sha256(bytes);
 }
-async function goNotices(source, add) {
-  await add("Go standard library", resolve(run("go", ["env", "GOROOT"], source, goEnvironment(), true), "LICENSE"));
+async function goNotices(source, name, add) {
+  await add("Go standard library", resolve(run("go", ["env", "GOROOT"], source, goEnvironment(name), true), "LICENSE"));
   for (const line of (await readFile(resolve(source, "vendor/modules.txt"), "utf8")).split("\n")) {
     const match = /^# (\S+) (\S+)/.exec(line);
     if (!match) continue;
@@ -95,6 +95,7 @@ async function licenseFiles(directory) {
 }
 async function standaloneDigests() {
   return {
+    "tinfoil-v3.wasm": await buildStandalone("tinfoil-v3", ["trusted_root.json", "profiles.json"], output, "V3_THIRD_PARTY_LICENSES.txt"),
     "snp-report-verifier.wasm": await buildStandalone("snp-report-verifier", "turin_cert_chain.pem", nvidiaOutput, "SNP_THIRD_PARTY_LICENSES.txt"),
     "github-release-verifier.wasm": await buildStandalone("github-release-verifier", "github_trusted_root.json", resolve("packages/privatemode/wasm"), "THIRD_PARTY_LICENSES.txt"),
   };
@@ -105,7 +106,7 @@ export const ${name} = Object.freeze(${JSON.stringify(entries, null, 2)});
 `;
   await writeFile(resolve("packages/core/src/nvidia-artifacts.ts"), generated("NVIDIA_ARTIFACTS", { "nvattest.wasm": digests["nvattest.wasm"], "nvattest.mjs": digests["nvattest.mjs"] }));
   await writeFile(resolve("packages/core/src/snp-artifacts.ts"), generated("SNP_ARTIFACTS", { "snp-report-verifier.wasm": digests["snp-report-verifier.wasm"] }));
-  await writeFile(resolve("packages/tinfoil/src/wasm-artifacts.ts"), generated("WASM_ARTIFACTS", { "tinfoil-public-build.wasm": digests["tinfoil-public-build.wasm"] }));
+  await writeFile(resolve("packages/tinfoil/src/wasm-artifacts.ts"), generated("WASM_ARTIFACTS", { "tinfoil-public-build.wasm": digests["tinfoil-public-build.wasm"], "tinfoil-v3.wasm": digests["tinfoil-v3.wasm"] }));
   await writeFile(resolve("packages/privatemode/src/release-artifacts.ts"), generated("RELEASE_ARTIFACTS", { "github-release-verifier.wasm": digests["github-release-verifier.wasm"] }));
   console.log(JSON.stringify(digests, null, 2));
 }
@@ -232,7 +233,7 @@ for (const crate of metadata.packages.filter(item => resolvedCrates.has(item.id)
   for (const file of files) await notice(`${crate.name} ${crate.version} (Rust, ${file})`, resolve(dirname(crate.manifest_path), file));
 }
 notices = helperNotices;
-await goNotices(goSource, notice);
+await goNotices(goSource, "tinfoil-public-build", notice);
 
 // Modules ship gzip-compressed; their pins cover the uncompressed bytes,
 // because compressed output varies between zlib versions.

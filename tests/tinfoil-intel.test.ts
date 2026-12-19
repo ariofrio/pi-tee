@@ -34,7 +34,7 @@ test("default public admission lists only profile models and stale selections ca
     for (const route of [undefined, "direct-public"] as const) {
       let routerOpened = 0;
       const integration = createTinfoilProvider({ route, router: { evidenceFetch: async () => { routerOpened++; throw Error("must not open the router"); } },
-        catalogFetch: async () => Response.json({ data: ["gemma4-31b", "gpt-oss-120b"].map(id => ({
+        catalogFetch: async () => Response.json({ data: ["gemma4-31b", "router-only"].map(id => ({
           id, type: "chat", tool_calling: true, endpoints: ["/v1/chat/completions"], context_window: 131072,
           pricing: { inputTokenPricePer1M: 1, outputTokenPricePer1M: 2 },
         })) }),
@@ -47,7 +47,7 @@ test("default public admission lists only profile models and stale selections ca
         // A non-profile model selected under provider-trust policy cannot reach the router
         // after switching back; it fails before any network request.
         integration.setPolicy("trust-provider-and-host");
-        const stale = integration.provider.getModels().find(m => m.id === "gpt-oss-120b");
+        const stale = integration.provider.getModels().find(m => m.id === "router-only");
         integration.setPolicy("public-builds,egress=metadata");
         assert.ok(stale);
         const result = await integration.provider.streamSimple(stale, normalizeContext({ messages: [{ role: "user", content: "synthetic prompt", timestamp: 1 }] }), { apiKey: "synthetic-key", maxRetries: 10 }).result();
@@ -58,7 +58,7 @@ test("default public admission lists only profile models and stale selections ca
       integration.setPolicy("public-builds");
       assert.equal(integration.provider.getModels().length, 0);
       integration.setPolicy("trust-provider-and-host");
-      assert.deepEqual(integration.provider.getModels().map(m => m.id), route ? ["gemma4-31b"] : ["gemma4-31b", "gpt-oss-120b"]);
+      assert.deepEqual(integration.provider.getModels().map(m => m.id), route ? ["gemma4-31b"] : ["gemma4-31b", "router-only"]);
       assert.equal(integration.getReport().settings?.position, "trust-provider-and-host");
     }
   } finally {

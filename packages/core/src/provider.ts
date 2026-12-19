@@ -94,7 +94,7 @@ export interface ProviderReport {
 }
 
 export interface TeeRouteDefinition {
-  /** Try this route only if the preceding named route has no qualifying session. */
+  /** Skip this route if the named route qualified at least as strongly as its potential. */
   fallbackFor?: string;
   preferenceReason?: string;
   id: string;
@@ -320,7 +320,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
           const routes = definition.routes;
           const appraise = async (route: TeeRouteDefinition) => {
             if (!routeAvailable(route, canonical)) return;
-            if (route.fallbackFor && sessions.some(session => session.security.route === route.fallbackFor)) {
+            if (route.fallbackFor && sessions.some(session => session.security.route === route.fallbackFor && compareRoutes(session.security, route.potential) <= 0)) {
               decisions.push({ route: route.id, accepted: false, picked: false, reason: `Not appraised: ${route.fallbackFor} qualifies. ${route.preferenceReason ?? "Preferred route qualifies."}`, trusts: [], gaps: [] });
               return;
             }

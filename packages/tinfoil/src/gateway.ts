@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { fetchUpstream, readBoundedBody, record, RouteRejection, TeeError, type SecurityPolicy } from "pi-tee-core";
+import { workerProject } from "./worker-profile.js";
 import { GATEWAY_MODELS, openEncryptedGatewayTransport, TINFOIL_GATEWAY_BASE_URL } from "./direct.js";
 import { appraiseWorker, PUBLIC_MODELS, WORKER_HOST, type PublicModel } from "./worker-appraisal.js";
 import { reuseAfterCompleteResponse, selectPublicWorker } from "./public-session.js";
@@ -30,7 +31,7 @@ export async function discoverGatewayWorkers(model: string, signal: AbortSignal,
     const response = await fetchUpstream(fetch, "https://inference-gateway.tinfoil.sh/catalog", { signal: bound, redirect: "error" }, "evidence", "TEE_WORKER_DISCOVERY_UNAVAILABLE");
     const catalog = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readBoundedBody(response.body, 2 * 1024 * 1024, bound))));
     const entry = record(catalog[model]);
-    if (entry.repo !== PUBLIC_MODELS[model] || !Array.isArray(entry.hosts) || !entry.hosts.length || entry.hosts.length > 128 ||
+    if (!workerProject(entry, model, PUBLIC_MODELS[model]) || !Array.isArray(entry.hosts) || !entry.hosts.length || entry.hosts.length > 128 ||
         entry.hosts.some(host => typeof host !== "string" || host.length > 253 || !WORKER_HOST.test(host))) throw new TeeError("TEE_WORKER_DISCOVERY_UNAVAILABLE");
     return [...new Set(entry.hosts as string[])];
   } catch (error) { signal.throwIfAborted(); throw new TeeError("TEE_WORKER_DISCOVERY_UNAVAILABLE", undefined, error instanceof TeeError ? error.upstream : undefined); }
@@ -53,7 +54,7 @@ export async function openRatedGatewayTransport(signal: AbortSignal, model: stri
   return {
     security: { ...keys.security, route: "tinfoil-gateway", observed: [...keys.security.observed,
       "TLS terminates at the unattested billing gateway, authenticated by WebPKI. It receives the API key, model and routing headers; bodies are sealed to the freshly appraised worker's own HPKE key.",
-      "Gateway is a fallback when no direct worker qualifies: direct exposes the key and metadata to fewer parties.",
+      "Gateway is a fallback when no equally strong direct worker qualifies: direct exposes the key and metadata to fewer parties.",
       `A 412 means the sealed worker is unavailable; this dispatch fails without a resend. A new request performs fresh selection and appraisal${policy.appraisal === "reuse" ? " unless appraisal=reuse keeps this one, which only a response read to its end does" : ""}.`,
       ...GATEWAY_LIMITATIONS,
     ] },

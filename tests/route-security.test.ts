@@ -18,9 +18,9 @@ const gateway: RouteSecurity = { ...near, route: "near-gateway", host: 2 };
 
 test("an equal-level Tinfoil gateway is used only when no direct worker qualifies", async () => {
   const model: Model<"openai-completions"> = { id: "m", provider: "test", name: "M", api: "openai-completions", baseUrl: "https://test.example/v1", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
-  for (const directAvailable of [true, false]) {
+  for (const directAvailable of [true, false, "weaker"] as const) {
     const opened: string[] = [], sent: string[] = [];
-    const integration = createTeeProvider({ id: "test", name: "Test", baseUrl: model.baseUrl, apiKeyEnv: "TEST_KEY", policy: "public-builds,egress=metadata",
+    const integration = createTeeProvider({ id: "test", name: "Test", baseUrl: model.baseUrl, apiKeyEnv: "TEST_KEY", policy: "public-builds-trust-host,egress=metadata,host=outdated-firmware,gpu=verified",
       parseCatalog: () => [model], catalogFetch: async () => Response.json({}), assumptions: [], openSdkTransport: async () => { throw Error(); },
       routes: [direct, { ...direct, route: "tinfoil-gateway" }].map(security => ({
         id: security.route, potential: security,
@@ -28,7 +28,7 @@ test("an equal-level Tinfoil gateway is used only when no direct worker qualifie
         openSession: async () => {
           opened.push(security.route);
           if (security.route === "tinfoil-direct" && !directAvailable) throw new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
-          return { security, transport: { fetch: async () => {
+          return { security: directAvailable === "weaker" && security === direct ? genoa : security, transport: { fetch: async () => {
             sent.push(security.route);
             return new Response('data: {"id":"c","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', { headers: { "content-type": "text/event-stream" } });
           } } };
@@ -38,9 +38,9 @@ test("an equal-level Tinfoil gateway is used only when no direct worker qualifie
     await integration.initializeCatalog();
     const result = await integration.provider.streamSimple(model, normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] }), { apiKey: "synthetic-key" }).result();
     assert.equal(result.stopReason, "stop");
-    assert.deepEqual(sent, [directAvailable ? "tinfoil-direct" : "tinfoil-gateway"]);
-    assert.equal(opened.includes("tinfoil-gateway"), !directAvailable);
-    if (directAvailable) assert.match(integration.getReport().routeDecisions!.find(r => r.route === "tinfoil-gateway")!.reason, /fewer parties/);
+    assert.deepEqual(sent, [directAvailable === true ? "tinfoil-direct" : "tinfoil-gateway"]);
+    assert.equal(opened.includes("tinfoil-gateway"), directAvailable !== true);
+    if (directAvailable === true) assert.match(integration.getReport().routeDecisions!.find(r => r.route === "tinfoil-gateway")!.reason, /fewer parties/);
   }
 });
 

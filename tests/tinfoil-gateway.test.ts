@@ -58,13 +58,15 @@ test("gateway discovery cannot expand repositories, hosts or model coverage", as
     return Response.json({ "glm-5-3": entry });
   });
   assert.deepEqual(await discover({ repo: "tinfoilsh/confidential-glm5-3-nvfp4", hosts: [host] }), [host]);
+  assert.deepEqual(await discover({ repo: "", project: "tinfoil-inference/glm-5-3", hosts: [host, host] }), [host]);
   for (const entry of [
     { repo: "tinfoilsh/other", hosts: [host] },
+    { repo: "", project: "tinfoil-inference/gemma4-31b", hosts: [host] },
     { repo: "tinfoilsh/confidential-glm5-3-nvfp4", hosts: ["attacker.example"] },
     { repo: "tinfoilsh/confidential-glm5-3-nvfp4", hosts: [] },
     { repo: "tinfoilsh/confidential-glm5-3-nvfp4", hosts: Array(129).fill(host) },
   ]) await assert.rejects(discover(entry), /TEE_WORKER_DISCOVERY_UNAVAILABLE/);
-  await assert.rejects(discover({}, "gemma4-31b"), /TEE_MODEL_UNAVAILABLE/);
+  await assert.rejects(discover({}, "decision-large"), /TEE_MODEL_UNAVAILABLE/);
 });
 
 test("relay appraisal sends a new nonce without credentials on every dispatch", async () => {

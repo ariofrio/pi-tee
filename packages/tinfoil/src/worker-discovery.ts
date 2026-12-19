@@ -1,4 +1,5 @@
 import { readBoundedBody, record, TeeError, withAbort } from "pi-tee-core";
+import { WORKER_HOST, workerProject } from "./worker-profile.js";
 import { isReleaseTag } from "./public-build.js";
 
 const deliveryUrls = [
@@ -12,7 +13,6 @@ export async function discoverTinfoilWorkers(options: {
 }): Promise<{ host: string; claimedTag: string }[]> {
   const { model, repository, signal } = options;
   if (!/^[a-z0-9-]{1,100}$/.test(model) || !/^tinfoilsh\/[a-z0-9-]{1,150}$/.test(repository)) throw new TeeError("TEE_REQUEST_REJECTED");
-  const hostPattern = /^[a-z0-9-]+-inf[0-9]+(?:-[0-9]+)?\.tinfoil\.containers\.tinfoil\.dev$/;
   for (const url of deliveryUrls) {
     signal.throwIfAborted();
     const bound = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
@@ -23,9 +23,9 @@ export async function discoverTinfoilWorkers(options: {
       const status = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
       const entry = record(record(status.models)[model]);
       const claimedTag = entry.tag;
-      if (entry.repo !== repository || !isReleaseTag(claimedTag)) continue;
+      if (!workerProject(entry, model, repository) || !isReleaseTag(claimedTag) || (entry.repo === "" && claimedTag.includes("+"))) continue;
       const hosts = Object.keys(record(entry.enclaves));
-      if (!hosts.length || hosts.length > 128 || hosts.some(host => !hostPattern.test(host) || host.length > 253)) continue;
+      if (!hosts.length || hosts.length > 128 || hosts.some(host => !WORKER_HOST.test(host) || host.length > 253)) continue;
       signal.throwIfAborted();
       // Ignore delivery-supplied measurements and keys: they cannot authorize inference.
       return hosts.map(host => ({ host, claimedTag }));

@@ -13,6 +13,7 @@ export { parseTinfoilCatalog, TINFOIL_BASE_URL } from "./catalog.js";
 export const TINFOIL_ASSUMPTIONS = [
   "Local OS, clock, Pi/runtime, enabled extensions/hooks/tools, locked dependencies and hash-checked verifier modules are trusted.",
   "Intel, AMD and NVIDIA are trusted as manufacturers. Evidence and route-wide levels are established for each request, including hidden plaintext components.",
+  "V3 worker admission is pending GPU integration and independent qualification. Catalog visibility is not permission to dispatch.",
   "Admitted public publishers are trusted for release correctness; B3 uses GitHub hosted workflows and Sigstore, without independent reproduction or per-release review.",
   "Direct transport binds keys before credentials/body and sends once. Gateway uses WebPKI TLS to an unattested billing host that receives the API key, model and headers; bodies are sealed to the appraised worker. A 412 is terminal, with no resend. Router transport also binds the freshly appraised router's keys and sends once; the router can read plaintext and selects unappraised workers.",
   "API credentials and authorization metadata reach Tinfoil. Whole-Pi-session protection remains unestablished.",

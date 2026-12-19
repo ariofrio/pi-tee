@@ -8,8 +8,8 @@ import { CERTIFICATE_CHAINS, PUBLIC_MODELS, REQUIRED_CLAIMS, WORKER_HOST } from 
 // Authority/rule identity, not a catalog of deployment digests. The local
 // installation's executable/dependency inventory remains a separate contract.
 const authorityPolicy = {
-  version: 2,
-  profile: "tinfoil-public-builds-v2",
+  version: 3,
+  profile: "tinfoil-public-builds-v3",
   models: PUBLIC_MODELS,
   // Discovery is untrusted; any host in this namespace is appraised freshly.
   workerHosts: WORKER_HOST.source,
@@ -27,12 +27,13 @@ const authorityPolicy = {
       firmware: SNP_FIRMWARE,
       guest: { debug: false, migrateMA: false, vmpl: 0, provisionalFirmware: false } },
     machinePolicies: "*-prod only",
-    platformSchemas: "v1 classic; v2 requires authenticated same-tag/run/commit classic companion, matching subjects and exact v2 projection",
+    platformSchemas: "Classic boot: v1 or exact v2 projection with authenticated same-tag/run/commit companion. IGVM: dedicated v2 policy plus verified launch.",
   },
   sigstoreRoot: "6494e21ea73fa7ee769f85f57d5a3e6a08725eae1e38c755fc3517c9e6bc0b66",
   issuer: "https://token.actions.githubusercontent.com",
   publicHostedWorkflows: [
-    ...Object.values(PUBLIC_MODELS).map(repo => `${repo}/.github/workflows/tinfoil-release-publish.yml@refs/tags/vMAJOR.MINOR.PATCH[+BUILD]`),
+    "tinfoilsh/inference/.github/workflows/containers.yml@refs/tags/vMAJOR.MINOR.PATCH",
+    ...Object.values(PUBLIC_MODELS).filter(repo => repo !== "tinfoilsh/inference").map(repo => `${repo}/.github/workflows/tinfoil-release-publish.yml@refs/tags/vMAJOR.MINOR.PATCH[+BUILD]`),
     "tinfoilsh/cvmimage/.github/workflows/release.yml@refs/tags/vMAJOR.MINOR.PATCH",
     "tinfoilsh/cvmimage/.github/workflows/platform-release.yml@refs/tags/platform-vMAJOR.MINOR.PATCH",
     "tinfoilsh/freshness-witness/.github/workflows/freshness.yml@refs/heads/main",
@@ -45,7 +46,9 @@ const authorityPolicy = {
     signedReferences: "certificate-chain leaf", nonceMatchingOcsp: true,
     requiredClaims: REQUIRED_CLAIMS, certificateChains: CERTIFICATE_CHAINS },
   localArtifacts: { ...NVIDIA_ARTIFACTS, ...WASM_ARTIFACTS },
-  runtime: "tinfoil-vllm-v1",
+  runtime: ["tinfoil-vllm-v1", "tinfoil-vllm-v2"],
+  v3: { config: "complete released file under model-configs, RFC 8785", guest: "+gpu IGVM",
+    freshness: "pinned registry receipt veto only, config + runtime + platform + CPU expiry", isolation: 3 },
   engineEntrypoints: ["vllm serve", "/opt/tinfoil/inference-sidecar vllm serve"],
   softwareContract: "public publishers preserve private per-boot keys, immutable runtime/model roots, closed engine egress and the NVIDIA protected channel/reset contract",
   transport: { tls: "TLS1.3-SPKI", body: "EHBP", sends: 1, rotation: "reject", cache: "fresh-encrypted-cache_salt" },

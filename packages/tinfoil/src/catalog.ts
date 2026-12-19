@@ -4,7 +4,7 @@ import type { Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai/compa
 export const TINFOIL_BASE_URL = "https://inference.tinfoil.sh/v1";
 
 export function parseTinfoilCatalog(value: unknown) {
-  return entries(value).filter((raw) => raw.type === "chat" && raw.tool_calling === true &&
+  return entries(value).filter((raw) => (raw.type === "chat" || (raw.type === "safety" && raw.id === "gpt-oss-safeguard-120b")) && raw.tool_calling === true &&
     strings(raw.endpoints).includes("/v1/chat/completions")).map((raw) => {
     const pricing = record(raw.pricing);
     const model = catalogModel({

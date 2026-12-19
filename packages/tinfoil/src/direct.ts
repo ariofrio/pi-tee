@@ -1,3 +1,4 @@
+import { WORKER_HOST, GATEWAY_MODELS } from "./worker-profile.js";
 import { randomBytes } from "node:crypto";
 import {
   limitResponseBody, MAX_ENCRYPTED_RESPONSE_BYTES, MAX_RESPONSE_BYTES,
@@ -11,12 +12,12 @@ export async function openEncryptedWorkerTransport(signal: AbortSignal, host: st
   return openEncryptedTransport(signal, keys.hpke, endpoint, logicalBaseUrl ?? `https://${host}/v1`, wireFetch ?? pinnedTlsFetch(endpoint, keys.tls, expiresAt), expiresAt);
 }
 
-export const GATEWAY_MODELS = Object.freeze(["deepseek-v4-1-flash", "glm-5-3"] as const);
+export { GATEWAY_MODELS };
 export const TINFOIL_GATEWAY_BASE_URL = "https://inference-gateway.tinfoil.sh/v1";
 
 /** One sealed dispatch; a 412 or any other error is terminal, with no resend. */
 export async function openEncryptedGatewayTransport(signal: AbortSignal, host: string, keys: { hpke: string }, model: string, expiresAt: number, wireFetch?: typeof globalThis.fetch): Promise<SdkTransport> {
-  if (!/^[a-z0-9-]+-inf[0-9]+(?:-[0-9]+)?\.tinfoil\.containers\.tinfoil\.dev$/.test(host) ||
+  if (!WORKER_HOST.test(host) ||
       !GATEWAY_MODELS.some(allowed => model === allowed)) throw new TeeError("TEE_REQUEST_REJECTED");
   const endpoint = `${TINFOIL_GATEWAY_BASE_URL}/chat/completions`;
   return openEncryptedTransport(signal, keys.hpke, endpoint, TINFOIL_GATEWAY_BASE_URL, wireFetch ?? webPkiTlsFetch(endpoint, expiresAt), expiresAt, {

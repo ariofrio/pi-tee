@@ -4,17 +4,8 @@ import { resolve } from "node:path";
 import { readBoundedBody, record } from "../packages/core/src/index.js";
 import { discoverTinfoilWorkers } from "../packages/tinfoil/src/worker-discovery.js";
 
-// Publisher routing anchors for the current Pi-compatible chat workloads.
+import { PUBLIC_MODELS as repositories } from "../packages/tinfoil/src/worker-profile.js";
 // This probe discovers/collects evidence; it does not qualify these publishers or workers.
-const repositories: Record<string, string> = {
-  "deepseek-v4-1-flash": "tinfoilsh/confidential-deepseek-v4-1-flash",
-  "glm-5-3": "tinfoilsh/confidential-glm5-3-nvfp4",
-  "glm-5-3-flash": "tinfoilsh/confidential-glm5-3-flash",
-  "kimi-k3": "tinfoilsh/confidential-kimi-k3",
-  "llama3-3-70b": "tinfoilsh/confidential-llama3-3-70b",
-  "gemma4-31b": "tinfoilsh/confidential-gemma4-31b",
-  "gpt-oss-120b": "tinfoilsh/confidential-gpt-oss-120b",
-};
 const saveEvidence = process.argv.includes("--save-evidence");
 if (process.argv.slice(2).some(arg => arg !== "--save-evidence")) throw new Error("Only --save-evidence is supported.");
 const directory = resolve(".scratch/work/worker-discovery-evidence");

@@ -69,12 +69,6 @@ function probe(host: string, signal: AbortSignal): Promise<boolean> {
   });
 }
 
-const defaultDeps: SelectionDeps = {
-  discover: async (model, signal) => (await discoverTinfoilWorkers({ model, repository: PUBLIC_MODELS[model], signal })).map(candidate => candidate.host),
-  reachable: reachableHosts,
-  appraise: (model, host, signal) => appraiseWorker({ model, host, signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]) }),
-};
-
 /** `scope` names the route; without it, every call appraises afresh. */
 export async function selectPublicWorker(model: PublicModel, signal: AbortSignal, deps: Partial<SelectionDeps> = {}, policy: SecurityPolicy = parsePolicy(), scope?: string) {
   const reuseKey = scope !== undefined && policy.appraisal === "reuse" ? JSON.stringify([scope, model, { ...policy, warnings: undefined }]) : undefined;
@@ -98,8 +92,14 @@ export async function selectPublicWorker(model: PublicModel, signal: AbortSignal
       `Reused the appraisal checked at ${checkedAt} (appraisal=reuse): this request sent no fresh challenge and rechecked no CPU, GPU, revocation, key or freshness evidence.`] } };
     return { host: stored.host, keys, settle: lease(stored) };
   }
-  const { discover, reachable } = { ...defaultDeps, ...deps };
-  const appraise = deps.appraise ?? ((model: PublicModel, host: string, signal: AbortSignal) => appraiseWorker({ model, host, signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]), policy }));
+  let claimedTag: string | undefined;
+  const discover = deps.discover ?? (async (model: PublicModel, signal: AbortSignal) => {
+    const workers = await discoverTinfoilWorkers({ model, repository: PUBLIC_MODELS[model], signal });
+    claimedTag = workers[0]?.claimedTag;
+    return workers.map(candidate => candidate.host);
+  });
+  const reachable = deps.reachable ?? reachableHosts;
+  const appraise = deps.appraise ?? ((model: PublicModel, host: string, signal: AbortSignal) => appraiseWorker({ model, host, claimedTag, signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]), policy }));
   const candidates = await reachable(await discover(model, signal), signal);
   signal.throwIfAborted();
   for (let index = candidates.length - 1; index > 0; index--) {
@@ -202,7 +202,7 @@ export const PUBLIC_BUILD_PROFILE: PublicBuildProfile = Object.freeze({
     "Local OS, clock, Pi/runtime, enabled extensions/hooks/tools, locked dependencies and the hash-checked WebAssembly CPU-helper/NVIDIA verifier modules are trusted.",
     "Intel TDX and AMD SEV-SNP manufacturer roots, hardware/firmware, signed collateral and revocation authenticate fresh CPU-bound device bytes and endpoint keys. Only production machine policies are accepted. TDX requires UpToDate appraisal and local floors; SEV-SNP requires firmware and microcode with the fixes from AMD-SB-3019, 3020, 3027, 3059 and 3061 for the reported CPU, AMD's CRL, a non-debug, non-migratable VMPL0 guest and the pinned tinfoilsh/edk2 OVMF in the recomputed launch digest.",
     "NVIDIA device/reference roots, fresh OCSP, signed golden references and the authenticated protected mode (SPT for one GPU, Blackwell MPT for several) are trusted with the manufacturer's protected-transfer/reset contract; local version floors constrain upgrades.",
-    "The public Tinfoil workload repositories for Gemma 4 31B, DeepSeek V4.1 Flash and GLM-5.3, plus the guest, platform and freshness workflows, GitHub OIDC/hosted builds and the finite Sigstore roots, authorize updates automatically.",
+    "V3 requires a complete released model config and separately authenticated guest, engine, platform and freshness receipts. V3 dispatch awaits GPU qualification and independent review.",
     "Those accepted publishers are trusted for correct measurements, safe dependency selection, private per-boot keys, immutable runtime/model inputs, closed engine egress and preserved GPU-channel/reset behavior. The engine image runs vLLM, optionally behind Tinfoil's inference-sidecar proxy, which also sees plaintext.",
     "OCI build/source claims inherit the workload publisher's release endorsement. Independent rebuilds and per-release source review are outside this policy.",
     "Tinfoil receives API credentials and host/path/domain metadata for authorization/billing, controls availability and chooses which advertised worker is reachable. The serving contract declares all plaintext/key-capable guest processes and constrained operator inputs.",

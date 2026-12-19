@@ -8,3 +8,4 @@ packages/privatemode/wasm/* -text
 packages/privatemode/manifests/*.json -text
 tools/github-release-verifier/github_trusted_root.json -text
 tools/tinfoil-public-build/testdata/* -text
+tools/tinfoil-v3/*.json -text
