@@ -101,7 +101,9 @@ test("gated native dispatch skips workers; independent ratings still reject malf
     assert.equal(request.headers.has("authorization"), false);
     assert.equal(request.body, null);
     if (url.pathname === "/catalog") return Response.json({ [model]: { repo: "", project: "tinfoil-inference/" + model, hosts: [host] } });
-    return Response.json({ challenge: { nonce: url.searchParams.get("nonce") }, collateral_format: "https://tinfoil.sh/predicate/attestation-collaterals/v3" });
+    return Response.json({ format: "https://tinfoil.sh/predicate/attestation/v3", challenge: { nonce: url.searchParams.get("nonce") },
+      collateral_format: "https://tinfoil.sh/predicate/attestation-collaterals/v3" },
+    { headers: { "x-tinfoil-project": "tinfoil-inference/" + model, "x-tinfoil-seal": "replica-a" } });
   };
   try {
     const integration = createTinfoilProvider({ route: "gateway", catalogFetch: async () => Response.json({ data: [{
@@ -117,7 +119,9 @@ test("gated native dispatch skips workers; independent ratings still reject malf
     assert.match(integration.getReport().routeDecisions![0]!.reason, /TEE_V3_QUALIFICATION_PENDING/);
     const ratings = await integration.discoverRatings("synthetic-key", AbortSignal.timeout(5000));
     await assert.rejects(ratings.routes[0]!.appraise(model, "public-builds,egress=metadata", AbortSignal.timeout(5000)), /TEE_ENVELOPE_REJECTED/);
-    assert.deepEqual(calls, ["/catalog", "/.well-known/tinfoil-attestation"]);
+    // The first safe label fails full verification; the duplicate in the
+    // exclusion response ends selection. No host-targeted fallback.
+    assert.deepEqual(calls, ["/catalog", "/replica-attestation", "/replica-attestation"]);
     assert.equal(integration.getReport().publicBuildVerification, "not-established");
   } finally { globalThis.fetch = original; }
 });

@@ -204,6 +204,7 @@ test("gateway-only status limits appear only when the configured route can use t
     const enabled = route === "auto" || route === "gateway";
     assert.equal(status.includes("frame boundary"), enabled, route);
     assert.equal(status.includes("no anti-replay"), enabled, route);
+    assert.equal(status.includes("Anonymous selection cannot guarantee caller eligibility"), enabled, route);
   }
 });
 

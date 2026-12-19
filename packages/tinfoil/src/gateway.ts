@@ -2,11 +2,13 @@ import { createHash } from "node:crypto";
 import { withAbort, fetchUpstream, readBoundedBody, record, RouteRejection, TeeError, type SecurityPolicy } from "pi-tee-core";
 import { classicRepo, workerProject, V3_DISPATCH_ENABLED, WORKER_MODELS } from "./worker-profile.js";
 import { openEncryptedGatewayTransport, TINFOIL_GATEWAY_BASE_URL } from "./direct.js";
-import { appraiseWorker, WORKER_HOST } from "./worker-appraisal.js";
+import { MAX_REPLICA_PICKS, REPLICA_ENDPOINT, REPLICA_SEAL } from "./replica.js";
+import { appraiseWorker, gatewayReplicas, WORKER_HOST } from "./worker-appraisal.js";
 import { collectPublicWorkers, deferWorker, openBestWorker, type WorkerSelection } from "./public-session.js";
 import { PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, PUBLIC_BUILD_PROFILE_ID } from "./public-policy.js";
 
 export const GATEWAY_LIMITATIONS = [
+  "V3 selection discloses the model and previous opaque replica labels to the gateway without caller credentials or cache hints. Anonymous selection cannot guarantee caller eligibility.",
   "Gateway EHBP authenticates individual frames, but has no authenticated end-of-stream marker: the gateway can truncate at a frame boundary. Pi's SSE finish_reason check detects an unfinished completion; trailing usage can still disappear.",
   "Gateway EHBP has no anti-replay: the gateway can replay a sealed request to the same worker, causing duplicate inference and billing, and return an equally authentic duplicate response. Client send-once does not prevent gateway replay.",
 ];
@@ -15,6 +17,8 @@ export const GATEWAY_LIMITATIONS = [
 // Include the extra metadata recipient and frame/replay limits in admission identity.
 const gatewayAuthorityDigest = createHash("sha256").update(JSON.stringify({
   workerAppraisal: PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, models: WORKER_MODELS,
+  v3Selection: { endpoint: REPLICA_ENDPOINT, seal: REPLICA_SEAL.source, model: "exact-project", challenge: "fresh-nonce",
+    authorization: "none", cacheHints: "none", exclude: "previous-labels", attempts: MAX_REPLICA_PICKS },
   transport: { endpoint: TINFOIL_GATEWAY_BASE_URL, tls: "TLS1.3-WebPKI", body: "worker-key-EHBP", sends: 1, rotation: "reject", seal: "X-Tinfoil-Seal: appraised worker", cache: "fresh-encrypted-cache_salt", responseCompleteness: "frames-only-SSE-finish_reason", replayProtection: "none" },
   metadataRecipient: "unattested inference-gateway.tinfoil.sh receives API key, model and headers",
 })).digest("hex");
@@ -29,7 +33,7 @@ async function gatewayCandidates(model: string, signal: AbortSignal, fetch = glo
   if (!gatewayModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
   const bound = AbortSignal.any([signal, AbortSignal.timeout(10000)]);
   try {
-    const response = await withAbort(fetchUpstream(fetch, "https://inference-gateway.tinfoil.sh/catalog", { signal: bound, redirect: "error" }, "evidence", "TEE_WORKER_DISCOVERY_UNAVAILABLE"), bound);
+    const response = await withAbort(fetchUpstream(fetch, "https://inference-gateway.tinfoil.sh/catalog", { signal: bound, redirect: "error", credentials: "omit" }, "evidence", "TEE_WORKER_DISCOVERY_UNAVAILABLE"), bound);
     const catalog = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readBoundedBody(response.body, 2 * 1024 * 1024, bound))));
     const entry = record(catalog[model]);
     if (!workerProject(entry, model, classicRepo(model, true)) || !Array.isArray(entry.hosts) || !entry.hosts.length || entry.hosts.length > 128 ||
@@ -48,17 +52,19 @@ export async function appraiseGatewayCandidates(signal: AbortSignal, model: stri
   selection: WorkerSelection = { dispatch: false },
 ) {
   if (!gatewayModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
-  let expectedV3 = false;
   const workers = await collectPublicWorkers(model, signal, {
     ...selection,
     discover: async (model, signal) => {
       const candidates = await gatewayCandidates(model, signal);
-      expectedV3 = candidates.v3;
-      if (selection.dispatch && expectedV3 && !V3_DISPATCH_ENABLED) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
-      return candidates.hosts;
+      // Keep the catalog generation and project checks, but never pick a
+      // v3 worker by host or fall back to host selection on failure.
+      if (!candidates.v3) return candidates.hosts;
+      if (selection.dispatch && !V3_DISPATCH_ENABLED) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
+      if (selection.requiredGeneration === "classic") throw new TeeError("TEE_ENVELOPE_REJECTED");
+      return gatewayReplicas(model, policy);
     },
     reachable: async hosts => hosts,
-    appraise: (model, host, signal) => appraise(model, host, signal, expectedV3),
+    appraise: (model, host, signal) => appraise(model, host, signal, false),
   }, policy, "tinfoil-gateway").catch(error => {
     if (error instanceof RouteRejection) throw new RouteRejection({ ...error.security, route: "tinfoil-gateway" });
     throw error;
@@ -71,5 +77,5 @@ export async function appraiseGatewayCandidates(signal: AbortSignal, model: stri
       ...GATEWAY_LIMITATIONS,
     ],
   }, model, `${PUBLIC_BUILD_PROFILE_ID}-gateway`, gatewayAuthorityDigest,
-    () => openEncryptedGatewayTransport(signal, worker.host, worker.keys, model, worker.keys.publicBuild.expiresAt)));
+    () => openEncryptedGatewayTransport(signal, worker.replica ?? worker.host, worker.keys, model, worker.keys.publicBuild.expiresAt)));
 }

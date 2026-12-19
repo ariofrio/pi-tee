@@ -6,6 +6,7 @@ import { assessGuestConfinement, guestSourceNow, type loadGuestSource } from "./
 export { CERTIFICATE_CHAINS, REQUIRED_CLAIMS } from "pi-tee-core";
 
 import { classicRepo, INFERENCE_REPO, V3_DISPATCH_ENABLED, WORKER_HOST, v3Model } from "./worker-profile.js";
+import { replicaPicker } from "./replica.js";
 import { verifyV3Artifacts } from "./v3-artifacts.js";
 export { WORKER_HOST };
 
@@ -13,13 +14,8 @@ const MAX_EARLY_GPUS = Math.max(...Object.values(GPU_POLICIES).map(rule => rule.
 
 function requireCondition(ok: unknown, code: string): asserts ok { if (!ok) throw new TeeError(code); }
 
-/**
- * Fresh public-build appraisal of one worker: CPU quote, release, guest,
- * container and runtime chain, then every CPU-bound GPU report. Returns the
- * quote-bound endpoint keys only after all of it passes.
- */
-export async function appraiseWorker(options: {
-  model: string; host: string; claimedTag?: string; expectedV3?: boolean; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch; nvidiaCollateralOrigin?: string;
+type WorkerOptions = {
+  model: string; host?: string; claimedTag?: string; expectedV3?: boolean; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch; nvidiaCollateralOrigin?: string;
   policy?: SecurityPolicy;
   /** External authenticated verifier seam; production uses the bundled helper. */
   verifyArtifacts?: typeof verifyPublicBuildArtifacts;
@@ -28,10 +24,18 @@ export async function appraiseWorker(options: {
   verifyGpus?: typeof runNvidiaVerifier;
   /** Guest source seam for the report-only isolation criteria. */
   loadGuestSource?: typeof loadGuestSource;
-}): Promise<{ tls: string; hpke: string; security: RouteSecurity; publicBuild: {
+};
+type WorkerKeys = { tls: string; hpke: string; security: RouteSecurity; publicBuild: {
   checkedAt: number; expiresAt: number; workloadDigest: string; platformDigest: string;
   cvmManifestDigest: string; imageDigest: string; configDigest: string; platform: "tdx" | "sev-snp"; gpus: number;
-} }> {
+} };
+
+/**
+ * Fresh public-build appraisal of one worker: CPU quote, release, guest,
+ * container and runtime chain, then every CPU-bound GPU report. Returns the
+ * quote-bound endpoint keys only after all of it passes.
+ */
+export async function appraiseWorker(options: WorkerOptions & { host: string }): Promise<WorkerKeys> {
   const classic = classicRepo(options.model, !!options.attestationRelay);
   requireCondition((classic || v3Model(options.model)) && WORKER_HOST.test(options.host), "TEE_REQUEST_REJECTED");
   const challengeAt = Date.now();
@@ -42,6 +46,17 @@ export async function appraiseWorker(options: {
   const url = `https://${options.attestationRelay ?? options.host}/.well-known/tinfoil-attestation?nonce=${nonce}${options.attestationRelay ? `&enclave=${encodeURIComponent(options.host)}` : ""}`;
   const response = await fetchUpstream(options.evidenceFetch ?? globalThis.fetch, url, { signal, redirect: "error" }, "evidence", "TEE_ATTESTATION_REJECTED");
   const raw = new TextDecoder("utf-8", { fatal: true }).decode(await readBoundedBody(response.body, 2 * 1024 * 1024, signal));
+  return appraiseEnvelope({ ...options, raw, nonce, challengeAt, signal, classic });
+}
+
+export function gatewayReplicas(model: string, policy: SecurityPolicy) {
+  return replicaPicker(model, evidence => appraiseEnvelope({ ...evidence, expectedV3: true, policy }));
+}
+
+async function appraiseEnvelope(options: WorkerOptions & {
+  raw: string; nonce: string; challengeAt: number; classic?: string;
+}): Promise<WorkerKeys> {
+  const { raw, nonce, challengeAt, signal, classic } = options;
   const envelope = JSON.parse(raw);
   const policy = options.policy ?? parsePolicy();
   const verifyGpus = options.verifyGpus ?? runNvidiaVerifier;
@@ -111,8 +126,8 @@ export async function appraiseWorker(options: {
     if (v3 && !V3_DISPATCH_ENABLED) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     return { tls: tls.data, hpke: hpke.data, security: {
       workerGeneration: v3 ? "v3" : "classic",
-      route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: build.hostLevel, gpu: rating.gpu, egress: 2, build: 3, review: 3, isolationCriteria,
-      observed: [options.host, `${build.platform}; ${count} GPUs declared by the authenticated release.`, ...rating.observed,
+      route: options.host === undefined ? "tinfoil-gateway" : "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: build.hostLevel, gpu: rating.gpu, egress: 2, build: 3, review: 3, isolationCriteria,
+      observed: [options.host ?? "Gateway-selected v3 replica.", `${build.platform}; ${count} GPUs declared by the authenticated release.`, ...rating.observed,
         ...(build.hostLevel === 2 ? ["AMD firmware is below local floors; authenticated publisher minima and production restrictions still passed."] : []),
         "Intel OutOfDate TDX workers are unavailable under every policy: the pinned verifier rejects them during authentication.",
         "Tinfoil handling commitments have not been reviewed."],
