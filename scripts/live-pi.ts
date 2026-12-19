@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { explicitRoute, verifyTinfoilDispatches } from "./live-pi-routes.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -12,9 +13,9 @@ assert.ok(!publicCandidate || provider === "tinfoil", "The public-build candidat
 const publicProduction = process.argv.includes("--public-builds");
 const gateway = process.argv.includes("--gateway");
 const direct = process.argv.includes("--direct");
-assert.ok(!direct || provider === "nearai", "Direct qualification requires nearai.");
-assert.ok(!gateway || (provider === "nearai" && !direct) || (provider === "tinfoil" && publicProduction), "Gateway qualification requires NEAR without --direct or Tinfoil --public-builds.");
-const nearRoute = direct ? "near-direct" : gateway && provider === "nearai" ? "near-gateway" : undefined;
+const pinned = explicitRoute(provider, process.argv.slice(3));
+const nearRoute = provider === "nearai" ? pinned : undefined;
+const tinfoilRoute = pinned === "tinfoil-direct" || pinned === "tinfoil-gateway" ? pinned : undefined;
 assert.ok(!publicProduction || (provider === "tinfoil" && !publicCandidate), "Select the production Tinfoil public policy separately from candidate registration.");
 const testPolicy = process.env.PI_TEE_POLICY ?? (publicCandidate || publicProduction ? "public-builds,egress=metadata" : "trust-provider-and-host");
 const cancelStreaming = process.argv.includes("--cancel-stream");
@@ -49,18 +50,24 @@ export default async function(pi) {
   });
 }
 `);
-if (gateway && provider === "tinfoil") await writeFile(entry, `
+if (tinfoilRoute) await writeFile(entry, `
 import { writeSync } from "node:fs";
 import { createTinfoilProvider } from ${JSON.stringify(resolve("packages/tinfoil/dist/index.js"))};
 export default async function(pi) {
-  const integration = createTinfoilProvider({route:"gateway"});
+  const integration = createTinfoilProvider({route:"${tinfoilRoute === "tinfoil-direct" ? "direct" : "gateway"}"});
   await integration.initializeCatalog();
   pi.registerProvider(integration.provider);
-  pi.on("message_end", async event => {
-    if (event.message.role !== "assistant") return;
-    const picked = integration.getReport().routeDecisions?.find(route => route.picked);
-    const security = picked?.security;
-    if (security) writeSync(3, JSON.stringify({type:"live_route_report",route:security.route,
+  // Sample the current dispatch before consuming its response, including RPC cancellation.
+  let dispatch = 0;
+  pi.on("before_provider_request", () => { dispatch++; });
+  pi.on("after_provider_response", event => {
+    const picked = integration.getReport().routeDecisions?.filter(route => route.picked);
+    const security = picked?.length === 1 && picked[0].accepted && picked[0].route === picked[0].security?.route && picked[0].security;
+    if (event.status !== 200 || !security?.cpuVerified) {
+      writeSync(3, JSON.stringify({type:"live_route_report",dispatch}) + "\\n");
+      return;
+    }
+    writeSync(3, JSON.stringify({type:"live_route_report",dispatch,route:security.route,
       code:security.code,host:security.host,gpu:security.gpu,egress:security.egress,
       gatewayDisclosed:security.observed.some(value=>value.includes("unattested billing gateway")),
     }) + "\\n");
@@ -140,7 +147,7 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   let abortSent = false;
   let headersSeen = false;
   let streamSeen = false;
-  let gatewayVerified = false;
+  const tinfoilReports: Event[] = [];
   const nearReports: Event[] = [];
   let forceTimer: ReturnType<typeof setTimeout> | undefined;
   const terminate = () => {
@@ -187,7 +194,7 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
       try { event = JSON.parse(line); } catch { continue; }
       if (event.type === "live_route_report") {
         if (nearRoute) nearReports.push(event);
-        gatewayVerified = event.route === "tinfoil-gateway" && event.code === 1 && event.host === 1 && event.gpu === 1 && event.egress === 2 && event.gatewayDisclosed === true;
+        if (tinfoilRoute) tinfoilReports.push(event);
       }
       if (event.type === "live_response_headers" && event.status === 200) {
         headersSeen = true;
@@ -206,7 +213,11 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   assert.equal(exitCode, 0, "Pi CLI did not exit cleanly.");
   const assistants = events.filter(e => e.type === "message_end" && e.message?.role === "assistant").map(e => e.message);
   assert.ok(assistants.length > 0, "Pi produced no completed assistant message.");
-  if (gateway && provider === "tinfoil") assert.equal(gatewayVerified, true, "Gateway dispatch did not report A1/H1/G1/X2 and its credential boundary.");
+  if (tinfoilRoute) {
+    assert.equal(metadata, "", "Truncated Tinfoil dispatch metadata.");
+    verifyTinfoilDispatches(tinfoilRoute, assistants.length, tinfoilReports);
+    console.log(`PASS: ${tinfoilRoute} A1/H1/G1/X2 on ${assistants.length} assistant dispatch(es).`);
+  }
   if (nearRoute) {
     assert.equal(nearReports.length, assistants.length, "Missing NEAR route report.");
     for (const report of nearReports) {
@@ -242,7 +253,7 @@ try {
   const requestedModel = process.argv[3]?.startsWith("--") ? undefined : process.argv[3];
   const model = requestedModel ?? models.find(m => m.id === (provider === "nearai" ? "Qwen/Qwen3.6-35B-A3B-FP8" : "gpt-oss-120b"))?.id ?? models[0]?.id;
   assert.ok(model && models.some(m => m.id === model), "Chosen model is absent from the selected policy catalog.");
-  console.log(`PASS: ${provider} ${gateway ? "compiled gateway adapter" : publicCandidate ? "compiled public-build candidate" : "compiled extension"}, native secret login, and catalog (${model}).`);
+  console.log(`PASS: ${provider} ${direct ? "compiled direct adapter" : gateway ? "compiled gateway adapter" : publicCandidate ? "compiled public-build candidate" : "compiled extension"}, native secret login, and catalog (${model}).`);
 
   if (!cancelOnly) {
     const basic = await runCli(model, "Reply with exactly PI_TEE_OK.");
