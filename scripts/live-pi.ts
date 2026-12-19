@@ -68,7 +68,12 @@ export default async function(pi) {
   const integration = createTinfoilProvider({route:"${tinfoilRoute === "tinfoil-direct" ? "direct" : "gateway"}",
     requiredGeneration:"${generation}",policy:"${QUALIFICATION_POLICY}"});
   await integration.initializeCatalog();
-  pi.registerProvider(observeTinfoil(integration, record => writeSync(3, JSON.stringify(record) + "\\n")));
+  const probe = observeTinfoil(integration, record => writeSync(3, JSON.stringify(record) + "\\n"),
+    { provider: "${provider}", model: process.env.PI_TEE_LIVE_MODEL, stage: process.env.PI_TEE_LIVE_STAGE });
+  pi.registerProvider(probe.provider);
+  pi.on("tool_execution_start", probe.toolStart);
+  pi.on("tool_execution_end", probe.toolEnd);
+  pi.on("after_provider_response", probe.headers);
 }
 `);
 if (publicCandidate) await writeFile(entry, `
@@ -99,11 +104,11 @@ export default function(pi) {
     const payload = event.payload;
     return { ...payload,
       ...(Object.hasOwn(payload, "max_tokens") ? { max_tokens: process.env.PI_TEE_LIVE_THINKING === "1" ? 2048 : 1024 } : { max_completion_tokens: process.env.PI_TEE_LIVE_THINKING === "1" ? 2048 : 1024 }),
-      ...(++requests > 4 ? { model: "live-test-request-limit" } : {}),
+      ...(!${!!tinfoilRoute} && ++requests > 4 ? { model: "live-test-request-limit" } : {}),
     };
   });
   pi.on("after_provider_response", async event => {
-    writeSync(3, JSON.stringify({type:"live_response_headers",ok:event.status === 200}) + "\\n");
+    if (!${!!tinfoilRoute}) writeSync(3, JSON.stringify({type:"live_response_headers",ok:event.status === 200}) + "\\n");
     // A test-only response-consumption barrier lets RPC abort reach a fast stream.
     if (process.env.PI_TEE_LIVE_CANCEL === "1") await new Promise(resolve => setTimeout(resolve, 1000));
   });
@@ -123,7 +128,10 @@ type Event = Record<string, any>;
 async function runCli(model: string, prompt: string, options: { tool?: boolean; thinking?: string; cancel?: boolean } = {}) {
   const current: Stage = options.cancel ? "cancel" : options.tool ? "tools" : options.thinking ? "reasoning" : "completion";
   stage = current;
-  const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir, [policyName]: testPolicy, PI_NEARAI_MODEL_VISIBILITY: "tee", PI_TEE_LIVE_THINKING: options.thinking && options.thinking !== "off" ? "1" : "0", PI_TEE_LIVE_CANCEL: options.cancel && !cancelStreaming ? "1" : "0" };
+  const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir, [policyName]: testPolicy,
+    PI_TEE_LIVE_MODEL: model, PI_TEE_LIVE_STAGE: current, PI_NEARAI_MODEL_VISIBILITY: "tee",
+    PI_TEE_LIVE_THINKING: options.thinking && options.thinking !== "off" ? "1" : "0",
+    PI_TEE_LIVE_CANCEL: options.cancel && !cancelStreaming ? "1" : "0" };
   delete env.NEARAI_API_KEY;
   delete env.TINFOIL_API_KEY;
   delete env.CHUTES_API_KEY;

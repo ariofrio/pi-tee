@@ -17,9 +17,8 @@ type Event = Record<string, any>;
 const summary = (metadata: Event[], events: Event[], flags = {}, stage: Stage = "completion") =>
   summarizeProbe(stage, "tinfoil-direct", "v3", events, metadata, flags);
 
-async function exercise(...modes: string[]) {
-  let index = 0, sends = 0;
-  const events: Event[] = [], metadata: Event[] = [];
+async function nativeFixture(modes: string[], onSend: () => void) {
+  let index = 0;
   const integration = createTeeProvider({ id: "test", name: "Test", baseUrl: model.baseUrl, apiKeyEnv: "TEST_KEY",
     policy: "public-builds,egress=metadata", assumptions: [], openSdkTransport: async () => { throw Error(); },
     parseCatalog: () => [model], catalogFetch: async () => Response.json({}),
@@ -27,11 +26,11 @@ async function exercise(...modes: string[]) {
       const mode = modes[index++];
       if (mode === "reject") throw new TeeError("TEE_ATTESTATION_REJECTED", sentinel);
       return { security, transport: { fetch: async () => {
-        sends++;
+        onSend();
         if (mode === "network") throw Error(sentinel);
         if (mode === "refused") return new Response(sentinel, { status: 403 });
         const tool = index < modes.length;
-        const delta = tool ? { tool_calls: [{ index: 0, id: sentinel, type: "function", function: { name: sentinel, arguments: "{}" } }] }
+        const delta = tool ? { tool_calls: [{ index: 0, id: sentinel, type: "function", function: { name: "synthetic_echo", arguments: JSON.stringify({ value: "pi-tee-π" }) } }] }
           : { content: sentinel };
         const choice = { index: 0, delta, finish_reason: tool ? "tool_calls" : "stop" };
         return new Response("data: " + JSON.stringify({ id: sentinel, choices: [choice] }) + "\n\ndata: [DONE]\n\n",
@@ -40,20 +39,32 @@ async function exercise(...modes: string[]) {
     } }],
   });
   await integration.initializeCatalog();
-  const provider = observeTinfoil(modes.includes("stale") ? { provider: integration.provider, getReport: () => ({
+  return integration;
+}
+
+async function exercise(...modes: string[]) {
+  let sends = 0;
+  const events: Event[] = [], metadata: Event[] = [];
+  const integration = await nativeFixture(modes, () => sends++);
+  const probe = observeTinfoil(modes.includes("stale") ? { provider: integration.provider, getReport: () => ({
     ...integration.getReport(), routeDecisions: [{ route: security.route, security, accepted: true, picked: true, reason: sentinel, trusts: [], gaps: [] }],
-  }) } : integration, record => metadata.push(record));
-  for (const mode of modes) {
+  }) } : integration, record => metadata.push(record), { provider: model.provider, model: model.id, stage: modes.length > 1 ? "tools" : "completion" });
+  for (const [index, mode] of modes.entries()) {
     const controller = new AbortController();
-    const message = await provider.streamSimple(model, context, { apiKey: "synthetic", signal: controller.signal,
+    const message = await probe.provider.streamSimple(model, context, { apiKey: "synthetic", signal: controller.signal,
       onPayload: () => mode === "invalid" ? { model: null } : undefined,
-      onResponse: ({ status }) => {
-        metadata.push({ type: "live_response_headers", ok: status === 200 });
+      onResponse: ({ status, headers }) => {
+        probe.headers({ status, headers: mode === "stale-hook" ? { ...headers } : headers });
         if (mode === "cancel") controller.abort();
       },
     }).result();
     events.push({ type: "message_end", message });
-    if (index < modes.length) events.push({ type: "tool_execution_end", toolName: sentinel, result: sentinel });
+    if (index + 1 < modes.length) {
+      const execution = { toolName: "synthetic_echo", toolCallId: sentinel, args: { value: "pi-tee-π" }, isError: false };
+      probe.toolStart(execution);
+      probe.toolEnd(execution);
+      events.push({ type: "tool_execution_end", ...execution, result: sentinel });
+    }
   }
   assert.equal(JSON.stringify(metadata).includes(sentinel), false);
   return { sends, metadata, events };
@@ -83,9 +94,41 @@ test("unreset reports and error text imitating a successful terminal cannot cert
   const ambiguous = summary(stale.metadata, stale.events);
   assert.equal(ambiguous.dispatches[0]?.pick, "unknown");
   assert.equal(ambiguous.verified, false);
+  const replaced = await exercise("stale-hook");
+  assert.equal(summary(replaced.metadata, replaced.events).verified, false);
   const good = await exercise("success");
   const forged = [{ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "stop" } }];
   assert.equal(summary(good.metadata, forged).verified, false);
+});
+
+test("both stream entry points share the pin, invocation budget and overlap rejection", async () => {
+  for (const stage of ["completion", "reasoning", "cancel", "tools"] as const) {
+    for (const mode of ["overlap", "no-execution", "early-execution", "wrong-provider", "wrong-model", "failed", "duplicate", "bad-args", "wrong-id"]) {
+      let entries = 0;
+      const integration = await nativeFixture(["success", "success"], () => {});
+      const provider = integration.provider;
+      const metadata: Event[] = [];
+      const probe = observeTinfoil({ ...integration, provider: { ...provider,
+        stream: (...args) => { entries++; return provider.stream(...args); },
+        streamSimple: (...args) => { entries++; return provider.streamSimple(...args); },
+      } }, m => metadata.push(m), { provider: model.provider, model: model.id, stage });
+      const execution = { toolName: "synthetic_echo", toolCallId: mode === "wrong-id" ? "other" : sentinel,
+        args: { value: "pi-tee-π", ...(mode === "bad-args" ? { extra: true } : {}) }, isError: mode === "failed" };
+      const execute = () => { probe.toolStart(execution); probe.toolEnd(execution); };
+      const first = probe.provider.stream(model, context, { apiKey: "synthetic" }).result();
+      if (mode === "early-execution") execute();
+      if (mode !== "overlap") await first;
+      if (!["overlap", "early-execution", "no-execution"].includes(mode)) execute();
+      const target = mode === "wrong-provider" ? { ...model, provider: "other" } : mode === "wrong-model" ? { ...model, id: "other" } : model;
+      if (mode === "duplicate") probe.toolStart(execution);
+      assert.throws(() => probe.provider.streamSimple(target, context), /dispatch rejected/, mode);
+      await first;
+      assert.throws(() => probe.provider.stream(model, context), /dispatch rejected/);
+      assert.equal(entries, 1);
+      assert.equal(metadata.at(-1)?.phase, "blocked");
+      assert.equal(JSON.stringify(metadata).includes(sentinel), false);
+    }
+  }
 });
 
 test("failed follow-up never inherits the prior pick or implies no send", async () => {
@@ -127,6 +170,11 @@ test("the actual two-turn probe checks generation, order, levels and disclosure 
     const reports = metadata.map(m => m.pick ? { ...m, route, gatewayDisclosed: route === "tinfoil-gateway" } : m);
     const valid = (records: Event[], pin: "classic" | "v3" = "v3") => summarizeProbe("tools", route, pin, events, records, {}).verified;
     assert.ok(valid(reports));
+    for (const dispatch of [undefined, 1, 2, 3]) {
+      assert.equal(valid(reports.map(m => m.type === "live_response_headers" ? { ...m, dispatch } : m)), false);
+    }
+    const stale = reports.find(m => m.type === "live_response_headers");
+    assert.equal(valid(reports.map(m => m.type === "live_response_headers" ? stale! : m)), false);
     const classic = reports.map(m => ({ ...m, workerGeneration: "classic", observed: ["v3"] }));
     assert.ok(valid(classic, "classic"));
     assert.ok(!valid(classic) && !valid(reports, "classic"));
