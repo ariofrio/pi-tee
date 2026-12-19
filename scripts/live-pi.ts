@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { explicitRoute, qualificationGeneration, QUALIFICATION_POLICY, selectedStage, type Stage } from "./live-pi-routes.js";
-import { summarizeProbe, toolFollowUp } from "./live-pi-probe.js";
+import { completeStage, summarizeProbe, toolFollowUp } from "./live-pi-probe.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { createAgentSessionServices } from "@earendil-works/pi-coding-agent";
 
 // Opt-in, billable tests. Credentials come from the caller's environment only.
@@ -16,9 +18,16 @@ const gateway = process.argv.includes("--gateway");
 const direct = process.argv.includes("--direct");
 const pinned = explicitRoute(provider, process.argv.slice(3));
 const generation = qualificationGeneration(provider, process.argv.slice(3), process.env);
-if (generation === "v3") {
-  const { V3_DISPATCH_ENABLED } = await import("../packages/tinfoil/dist/worker-profile.js");
-  assert.ok(V3_DISPATCH_ENABLED, "The compiled v3 dispatch gate is closed.");
+const root = process.cwd();
+const piBinary = process.env.PI_TEE_LIVE_PI_BINARY;
+const childCli = resolve(root, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js");
+if (generation === "v3" || (provider === "tinfoil" && !pinned && !publicCandidate)) {
+  const { qualifiedV3Child, qualifiedV3Gateway } = await import("../packages/tinfoil/dist/worker-profile.js");
+  // The child resolves a fresh catalog. No requested ID rules out a v3 fallback.
+  assert.ok(piBinary === undefined && realpathSync(root) === realpathSync(fileURLToPath(new URL("../", import.meta.url))) &&
+    qualifiedV3Child(childCli), "V3 requires the locked Pi CLI in this checkout.");
+  if (generation === "v3")
+    assert.ok(pinned === "tinfoil-gateway" && qualifiedV3Gateway(process.argv[3]), "V3 is not qualified for this route, model or runtime.");
 }
 const nearRoute = provider === "nearai" ? pinned : undefined;
 const tinfoilRoute = pinned === "tinfoil-direct" || pinned === "tinfoil-gateway" ? pinned : undefined;
@@ -36,8 +45,6 @@ const keyName = provider === "nearai" ? "NEARAI_API_KEY" : provider === "chutes"
 const key = process.env[keyName];
 assert.ok(key, `Set ${keyName} without placing it in command arguments.`);
 const policyName = "PI_TEE_POLICY";
-const root = process.cwd();
-const piBinary = process.env.PI_TEE_LIVE_PI_BINARY;
 assert.ok(!piBinary || isAbsolute(piBinary), "A test Pi binary must use an absolute path.");
 await mkdir(".scratch/work", { recursive: true });
 const scratch = await mkdtemp(resolve(".scratch/work/pi-live-"));
@@ -60,20 +67,15 @@ export default async function(pi) {
   });
 }
 `);
+const probeModule = JSON.stringify(resolve("scripts/live-pi-probe.ts"));
 if (tinfoilRoute) await writeFile(entry, `
-import { writeSync } from "node:fs";
 import { createTinfoilProvider } from ${JSON.stringify(resolve("packages/tinfoil/dist/index.js"))};
-import { observeTinfoil } from ${JSON.stringify(resolve("scripts/live-pi-probe.ts"))};
+import { registerTinfoilProbe } from ${probeModule};
 export default async function(pi) {
   const integration = createTinfoilProvider({route:"${tinfoilRoute === "tinfoil-direct" ? "direct" : "gateway"}",
     requiredGeneration:"${generation}",policy:"${QUALIFICATION_POLICY}"});
   await integration.initializeCatalog();
-  const probe = observeTinfoil(integration, record => writeSync(3, JSON.stringify(record) + "\\n"),
-    { provider: "${provider}", model: process.env.PI_TEE_LIVE_MODEL, stage: process.env.PI_TEE_LIVE_STAGE });
-  pi.registerProvider(probe.provider);
-  pi.on("tool_execution_start", probe.toolStart);
-  pi.on("tool_execution_end", probe.toolEnd);
-  pi.on("after_provider_response", probe.headers);
+  registerTinfoilProbe(pi, integration);
 }
 `);
 if (publicCandidate) await writeFile(entry, `
@@ -92,6 +94,23 @@ export default async function(pi) {
   pi.registerProvider(integration.provider);
 }
 `);
+// Use the real extension (including its policy and automatic route selection).
+// Wrap only the child's native registration, before Pi can enter either stream.
+const functional = provider === "tinfoil" && !tinfoilRoute;
+const childEntry = functional ? join(scratch, "guarded.ts") : entry;
+if (functional) await writeFile(childEntry, `
+import load from ${JSON.stringify(entry)};
+import { registerTinfoilProbe } from ${probeModule};
+export default async function(pi) {
+  let registered = false;
+  await load({ ...pi, registerProvider(provider) {
+    if (registered || provider.id !== "tinfoil") throw Error("Unexpected provider registration");
+    registered = true;
+    registerTinfoilProbe(pi, { provider });
+  } });
+  if (!registered) throw Error("Missing provider registration");
+}
+`);
 const testExtension = join(scratch, "synthetic.ts");
 await mkdir(cwd);
 await mkdir(agentDir, { mode: 0o700 });
@@ -104,11 +123,11 @@ export default function(pi) {
     const payload = event.payload;
     return { ...payload,
       ...(Object.hasOwn(payload, "max_tokens") ? { max_tokens: process.env.PI_TEE_LIVE_THINKING === "1" ? 2048 : 1024 } : { max_completion_tokens: process.env.PI_TEE_LIVE_THINKING === "1" ? 2048 : 1024 }),
-      ...(!${!!tinfoilRoute} && ++requests > 4 ? { model: "live-test-request-limit" } : {}),
+      ...(${provider !== "tinfoil"} && ++requests > 4 ? { model: "live-test-request-limit" } : {}),
     };
   });
   pi.on("after_provider_response", async event => {
-    if (!${!!tinfoilRoute}) writeSync(3, JSON.stringify({type:"live_response_headers",ok:event.status === 200}) + "\\n");
+    if (${provider !== "tinfoil"}) writeSync(3, JSON.stringify({type:"live_response_headers",ok:event.status === 200}) + "\\n");
     // A test-only response-consumption barrier lets RPC abort reach a fast stream.
     if (process.env.PI_TEE_LIVE_CANCEL === "1") await new Promise(resolve => setTimeout(resolve, 1000));
   });
@@ -138,11 +157,11 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   delete env.PRIVATEMODE_API_KEY;
   // The real key is in Pi's isolated store: a successful call also checks stored-key precedence.
   env[keyName] = "synthetic-invalid-environment-key";
-  const args = [...(piBinary ? [] : [resolve(root, "node_modules/@earendil-works/pi-coding-agent/dist/cli.js")]),
+  const args = [...(piBinary ? [] : [childCli]),
     "--provider", provider!, "--model", model, "--thinking", options.thinking ?? "off",
     "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp",
     "--system-prompt", "Follow the user's synthetic test instructions concisely.",
-    "-e", entry, "-e", testExtension,
+    "-e", childEntry, "-e", testExtension,
     ...(options.tool ? ["--tools", "synthetic_echo"] : ["--no-tools"]),
     "--mode", options.cancel ? "rpc" : "json", ...(options.cancel ? [] : ["-p", prompt]),
   ];
@@ -203,7 +222,7 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
       try { event = JSON.parse(line); } catch { malformed = true; continue; }
       if (!event || typeof event !== "object" || Array.isArray(event)) { malformed = true; continue; }
       if (nearRoute && event.type === "live_route_report") nearReports.push(event);
-      if (tinfoilRoute) records.push(event);
+      if (provider === "tinfoil") records.push(event);
       if (event.type === "live_response_headers" && event.ok === true) {
         headersSeen = true;
         if (options.cancel && !cancelStreaming) abort();
@@ -227,6 +246,9 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
     console.log(`PASS: ${tinfoilRoute} ${generation} A1/H1/G1/X2 on ${assistants.length} assistant dispatch(es).`);
   }
   check(!timedOut && !overflow && !truncated && !malformed && exitCode === 0, "child process or metadata failure");
+  if (functional) check(completeStage(current, events, records) &&
+    assistants.every(message => message.provider === provider && message.model === model),
+    "incomplete or rejected dispatch evidence");
   check(assistants.length > 0, "no completed assistant");
   if (nearRoute) {
     assert.equal(nearReports.length, assistants.length, "Missing NEAR route report.");
@@ -263,6 +285,8 @@ try {
   const requestedModel = process.argv[3]?.startsWith("--") ? undefined : process.argv[3];
   const model = requestedModel ?? models.find(m => m.id === (provider === "nearai" ? "Qwen/Qwen3.6-35B-A3B-FP8" : "gpt-oss-120b"))?.id ?? models[0]?.id;
   assert.ok(model && models.some(m => m.id === model), "Chosen model is absent from the selected policy catalog.");
+  if (provider === "tinfoil") check(models.filter(m => m.provider === provider && m.id === model).length === 1,
+    "ambiguous provider or model");
   console.log(`${only ? "PARTIAL" : "FULL RUN"}: ${provider} native login and catalog; ${only ?? "all applicable stages"}.`);
 
   if (!only || only === "completion") {

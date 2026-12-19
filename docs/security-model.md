@@ -52,7 +52,7 @@ Every plaintext/key recipient counts, including routers, sidecars, KMS, secret s
 
 `verifier=local` is the default. For [legacy GPU reports](reference/hardware-policy.md#nvidia-gpus), opt-in NRAS authenticates NVIDIA's overall and detached device tokens, then applies the same mode, coverage, count, freshness, certificate/reference and firmware checks. It adds trust in service keys, insiders and appraisal policy; discloses GPU identity and attestation timing to NVIDIA; and depends on service availability. A remote verdict alone cannot qualify a route. [Settings and no-effect cases](reference/policy.md#forced-values-and-categories).
 
-`appraisal=per-request` is the default. Opt-in `appraisal=reuse` lets Tinfoil public requests reuse an accepted worker appraisal within its admission expiry; their levels then describe that earlier appraisal, not evidence fresh for the request. [What it weakens](reference/policy.md#appraisal-reuse).
+`appraisal=per-request` is the default. Opt-in `appraisal=reuse` lets classic Tinfoil public requests reuse an accepted worker appraisal within its admission expiry; their levels then describe that earlier appraisal, not evidence fresh for the request. [What it weakens](reference/policy.md#appraisal-reuse). [V3 gateway](providers/tinfoil.md#public-workers) appraisals are never reused. An authenticated route requiring local GPU appraisal keeps that requirement through [composition](../packages/core/src/security.ts): unchecked policies, NRAS and G3 cannot satisfy it.
 
 ## Status and commitments
 

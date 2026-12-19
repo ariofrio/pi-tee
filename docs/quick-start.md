@@ -1,6 +1,6 @@
 # Quick start
 
-Use Node 24 and the locked checkout. Verifiers ship as hash-checked WebAssembly; no Docker, compiler or separately installed verifier is needed. [Runtime qualification and limits](reference/support-limits.md). Fresh tarball installs can resolve different SDK dependencies and need separate qualification.
+Use Node 24 and the locked checkout. For the [four Tinfoil v3 gateways](providers/tinfoil.md#public-workers), put Node 26.15.0 and its npm first on `PATH` on Linux x64 for every step below. Use locked Pi 1.0.4, keep runtime security defaults and disable core dumps (`ulimit -c 0`). Verifiers ship as hash-checked WebAssembly; no Docker, compiler or separately installed verifier is needed. [Runtime qualification and limits](reference/support-limits.md). Fresh tarball installs can resolve different SDK dependencies and need separate qualification.
 
 ```sh
 npm ci --ignore-scripts

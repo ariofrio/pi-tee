@@ -9,7 +9,8 @@ const mode = process.env.PROBE_CASE;
 const offline = () => { throw Error("Network disabled"); };
 Socket.prototype.connect = globalThis.fetch = offline;
 registerHooks({ resolve(specifier, context, next) {
-  if (specifier.endsWith("/packages/tinfoil/dist/index.js")) return { url: import.meta.url, shortCircuit: true };
+  if (specifier.endsWith("/packages/tinfoil/dist/index.js") ||
+      (specifier === "./index.js" && context.parentURL?.endsWith("/packages/tinfoil/dist/extension.js"))) return { url: import.meta.url, shortCircuit: true };
   return next(specifier, context);
 } });
 
@@ -20,6 +21,7 @@ if (child) {
   fs.writeSync = (fd, data, ...args) => {
     if (fd === 3 && typeof data === "string") {
       const record = JSON.parse(data);
+      if (mode === "missing" && record.phase === "end") return Buffer.byteLength(data);
       if (record.type === "live_response_headers") {
         first ??= data;
         if (mode === "stale") data = first;
@@ -31,11 +33,14 @@ if (child) {
   syncBuiltinESMExports();
 }
 
-export function createTinfoilProvider({ route, requiredGeneration, policy }) {
-  const id = !child ? "fixture" : mode === "drift" ? "fixture-longer" : mode === "fallback" ? "unrelated" : "fixture";
-  const model = { id, name: id, provider: "tinfoil", api: "openai-completions", baseUrl: "https://test.invalid/v1",
+export function createTinfoilProvider({ route, requiredGeneration, policy } = {}) {
+  if (process.env.PROBE_AUTO && (route || requiredGeneration || policy || process.env.PI_TEE_POLICY !== process.env.PROBE_AUTO))
+    throw Error("unexpected pin or policy change");
+  policy ??= process.env.PI_TEE_POLICY;
+  const id = !child ? "fixture" : mode === "drift" ? "fixture-longer" : ["fallback", "display"].includes(mode) ? "unrelated" : "fixture";
+  const model = { id, name: mode === "display" ? "fixture" : id, provider: "tinfoil", api: "openai-completions", baseUrl: "https://test.invalid/v1",
     input: ["text"], reasoning: true, contextWindow: 8192, maxTokens: 2048, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
-  const security = { route: "tinfoil-" + route, workerGeneration: requiredGeneration, provider: "Tinfoil", cpuVerified: true,
+  const security = { route: "tinfoil-" + (route ?? "direct"), workerGeneration: requiredGeneration, provider: "Tinfoil", cpuVerified: true,
     code: 1, host: 1, gpu: 1, egress: 2, build: 3, review: 3, observed: route === "gateway" ? ["unattested billing gateway"] : [] };
   let sends = 0;
   async function fetch(_input, init) {

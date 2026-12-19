@@ -6,6 +6,8 @@ export interface RouteSecurity {
   cpuVerified: boolean;
   /** Worker verifier path that authenticated this evidence, not a discovery hint. */
   workerGeneration?: "classic" | "v3";
+  /** This appraised path requires checked local GPU evidence even for flexible callers. */
+  requiresLocalGpuAppraisal?: boolean;
   code: 1 | 2 | 3;
   host: 1 | 2 | 3;
   gpu: 1 | 2 | 3;
@@ -108,6 +110,8 @@ export function assessRoute(policy: SecurityPolicy, route: RouteSecurity): Omit<
     const actual = route[axis];
     if (!Number.isInteger(actual) || actual < 1 || actual > 3 || actual > POLICY_VALUES[axis].indexOf(policy[axis] as never) + 1) failures.push(`${axis} level ${actual} exceeds ${axis}=${policy[axis]}`);
   }
+  if (route.requiresLocalGpuAppraisal && (policy.gpu === "unchecked" || policy.verifier !== "local" || route.gpu === 3))
+    failures.push("local GPU appraisal is required");
   if (route.host === 3 && route.gpu < 3) failures.push("stale CPU evidence cannot establish G1 or G2");
   if (route.code > 1 && route.egress < 3) failures.push("private or unknown code cannot establish an egress limit");
   if (route.code === 1 && policy.code === "public-release") {
@@ -175,6 +179,7 @@ export function weakestRoute(route: string, provider: string, components: readon
     egress: Math.max(3 * Number(components.length === 0), ...components.map(c => c.egress)) as RouteSecurity["egress"],
     build: Math.max(4 * Number(components.length === 0), ...components.map(c => c.build ?? 4)) as RouteSecurity["build"],
     review: Math.max(3 * Number(components.length === 0), ...components.map(c => c.review ?? 3)) as RouteSecurity["review"],
+    ...(components.some(c => c.requiresLocalGpuAppraisal) && { requiresLocalGpuAppraisal: true }),
     ...weakestIsolation(components),
     observed: [...new Set(components.flatMap(c => c.observed))],
   };

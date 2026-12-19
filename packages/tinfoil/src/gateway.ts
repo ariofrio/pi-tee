@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { withAbort, fetchUpstream, readBoundedBody, record, RouteRejection, TeeError, type SecurityPolicy } from "pi-tee-core";
-import { classicRepo, workerProject, V3_DISPATCH_ENABLED, WORKER_MODELS } from "./worker-profile.js";
+import { classicRepo, workerProject, requireV3Gateway, WORKER_MODELS } from "./worker-profile.js";
 import { openEncryptedGatewayTransport, TINFOIL_GATEWAY_BASE_URL } from "./direct.js";
 import { MAX_REPLICA_PICKS, REPLICA_ENDPOINT, REPLICA_SEAL } from "./replica.js";
 import { appraiseWorker, gatewayReplicas, WORKER_HOST } from "./worker-appraisal.js";
@@ -52,6 +52,8 @@ export async function appraiseGatewayCandidates(signal: AbortSignal, model: stri
   selection: WorkerSelection = { dispatch: false },
 ) {
   if (!gatewayModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
+  const dispatch = selection.dispatch === true;
+  if (!classicRepo(model, true) || selection.requiredGeneration === "v3") requireV3Gateway(model, policy, dispatch);
   const workers = await collectPublicWorkers(model, signal, {
     ...selection,
     discover: async (model, signal) => {
@@ -59,9 +61,8 @@ export async function appraiseGatewayCandidates(signal: AbortSignal, model: stri
       // Keep the catalog generation and project checks, but never pick a
       // v3 worker by host or fall back to host selection on failure.
       if (!candidates.v3) return candidates.hosts;
-      if (selection.dispatch && !V3_DISPATCH_ENABLED) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
       if (selection.requiredGeneration === "classic") throw new TeeError("TEE_ENVELOPE_REJECTED");
-      return gatewayReplicas(model, policy);
+      return gatewayReplicas(model, policy, dispatch);
     },
     reachable: async hosts => hosts,
     appraise: (model, host, signal) => appraise(model, host, signal, false),
@@ -73,9 +74,18 @@ export async function appraiseGatewayCandidates(signal: AbortSignal, model: stri
     ...worker.keys.security, route: "tinfoil-gateway", observed: [...worker.keys.security.observed,
       "TLS terminates at the unattested billing gateway, authenticated by WebPKI. It receives the API key, model and routing headers; bodies are sealed to the freshly appraised worker's own HPKE key.",
       "Gateway is a fallback when no equally strong direct worker qualifies: direct exposes the key and metadata to fewer parties.",
-      `A 412 means the sealed worker is unavailable; this dispatch fails without a resend. A new request performs fresh selection and appraisal${policy.appraisal === "reuse" ? " unless appraisal=reuse keeps this one, which only a response read to its end does" : ""}.`,
+      `A 412 is terminal; its cause is not established. No resend. A new request performs fresh selection and appraisal${!worker.replica && policy.appraisal === "reuse" ? " unless appraisal=reuse keeps this one, which only a response read to its end does" : ""}.`,
       ...GATEWAY_LIMITATIONS,
     ],
   }, model, `${PUBLIC_BUILD_PROFILE_ID}-gateway`, gatewayAuthorityDigest,
-    () => openEncryptedGatewayTransport(signal, worker.replica ?? worker.host, worker.keys, model, worker.keys.publicBuild.expiresAt)));
+    async () => {
+      if (worker.replica) {
+        requireV3Gateway(model, policy, dispatch);
+        // Ratings validate admission and endpoint but must never acquire a
+        // usable transport, even when sampled inside the qualified CLI.
+        if (!dispatch) return { baseUrl: TINFOIL_GATEWAY_BASE_URL,
+          fetch: async () => { throw new TeeError("TEE_REQUEST_REJECTED"); } };
+      }
+      return openEncryptedGatewayTransport(signal, worker.replica ?? worker.host, worker.keys, model, worker.keys.publicBuild.expiresAt);
+    }));
 }

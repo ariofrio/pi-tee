@@ -89,6 +89,34 @@ test("default admission includes the build refinement, not just the displayed le
   assert.equal(integration.getReport().lastRequest, "not-run");
 });
 
+test("a local GPU requirement changes the weakest rating without adding probes or trusting the wrong mode", async () => {
+  const marked = { ...good, requiresLocalGpuAppraisal: true as const };
+  const integration = setup([{ id: good.route, potential: good, openSession: async () => ({
+    security: marked, transport: { fetch },
+  }) }]);
+  const [row] = (await ratingsReport([integration], () => key, commit)).rows;
+  assert.equal(row!.tier1, true);
+  assert.equal(row!.policy, "trust-provider-and-host,host=outdated-firmware,gpu=gaps");
+  assert.equal(row!.mostPermissivePolicy, row!.policy);
+  assert.equal(row!.tightestPolicy, "public-builds,egress=metadata");
+  assert.deepEqual(row!.attempts, []);
+
+  // Even a catalog implementation that returns a marked result on its
+  // unchecked attempt must not turn the failed checked sample into approval.
+  const modes: string[] = [];
+  const catalog = await integration.discoverRatings(key, AbortSignal.timeout(5000));
+  catalog.routes[0]!.appraise = async (_, mode) => {
+    modes.push(mode);
+    if (mode !== "trust-provider-and-host") throw new TeeError("TEE_GPU_POLICY_REJECTED");
+    return { security: marked, checkedAt: Date.now() };
+  };
+  const [blocked] = (await ratingsReport([{ ...integration, discoverRatings: async () => catalog }], () => key, commit)).rows;
+  assert.deepEqual(modes, [row!.policy, "trust-provider-and-host"]);
+  assert.equal(blocked!.admitted, false);
+  assert.equal(blocked!.mostPermissivePolicy, null);
+  assert.equal(blocked!.tightestPolicy, null);
+});
+
 test("unchecked GPU approval requires its own fresh session, never a rejected candidate", async () => {
   const security = { ...good, host: 2 as const, gpu: 3 as const };
   const integration = setup([{ id: good.route, potential: good, openSession: async ({ policy }) => {

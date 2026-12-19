@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeContext, type Model } from "@earendil-works/pi-ai/compat";
 import { createTeeProvider, TeeError, upstreamFailure, type ProviderReport, type RouteSecurity } from "pi-tee-core";
-import { observeTinfoil, summarizeProbe, toolFollowUp, type Stage } from "../scripts/live-pi-probe.js";
+import { completeStage, observeTinfoil, summarizeProbe, toolFollowUp, type Stage } from "../scripts/live-pi-probe.js";
 import { qualificationGeneration, selectedStage } from "../scripts/live-pi-routes.js";
 
 const sentinel = "TEE_SECRET_SENTINEL";
@@ -66,7 +66,8 @@ async function exerciseWithReport(project: (report: ProviderReport) => ProviderR
     }).result();
     events.push({ type: "message_end", message });
     if (index + 1 < modes.length) {
-      const execution = { toolName: "synthetic_echo", toolCallId: sentinel, args: { value: "pi-tee-π" }, isError: false };
+      const execution = { toolName: "synthetic_echo", toolCallId: sentinel, args: { value: "pi-tee-π" }, isError: false,
+        result: { content: [{ type: "text", text: "echo:pi-tee-π" }] } };
       probe.toolStart(execution);
       probe.toolEnd(execution);
       events.push({ type: "tool_execution_end", ...execution, result: sentinel });
@@ -174,7 +175,7 @@ test("unreset reports and error text imitating a successful terminal cannot cert
 
 test("both stream entry points share the pin, invocation budget and overlap rejection", async () => {
   for (const stage of ["completion", "reasoning", "cancel", "tools"] as const) {
-    for (const mode of ["overlap", "no-execution", "early-execution", "wrong-provider", "wrong-model", "failed", "duplicate", "bad-args", "wrong-id"]) {
+    for (const mode of ["overlap", "no-execution", "early-execution", "wrong-provider", "wrong-model", "failed", "duplicate", "bad-args", "wrong-id", "wrong-result"]) {
       let entries = 0;
       const integration = await nativeFixture(["success", "success"], () => {});
       const provider = integration.provider;
@@ -184,7 +185,8 @@ test("both stream entry points share the pin, invocation budget and overlap reje
         streamSimple: (...args) => { entries++; return provider.streamSimple(...args); },
       } }, m => metadata.push(m), { provider: model.provider, model: model.id, stage });
       const execution = { toolName: "synthetic_echo", toolCallId: mode === "wrong-id" ? "other" : sentinel,
-        args: { value: "pi-tee-π", ...(mode === "bad-args" ? { extra: true } : {}) }, isError: mode === "failed" };
+        args: { value: "pi-tee-π", ...(mode === "bad-args" ? { extra: true } : {}) }, isError: mode === "failed",
+        result: { content: [{ type: "text", text: mode === "wrong-result" ? sentinel : "echo:pi-tee-π" }] } };
       const execute = () => { probe.toolStart(execution); probe.toolEnd(execution); };
       const first = probe.provider.stream(model, context, { apiKey: "synthetic" }).result();
       if (mode === "early-execution") execute();
@@ -200,6 +202,23 @@ test("both stream entry points share the pin, invocation budget and overlap reje
       assert.equal(JSON.stringify(metadata).includes(sentinel), false);
     }
   }
+});
+
+test("functional evidence requires exact, ordered observations but no route or generation claim", async () => {
+  const { events, metadata } = await exercise("success", "success");
+  const records: Event[] = metadata.map(m => ({ ...m, pick: "unknown" }));
+  assert.ok(completeStage("tools", events, records));
+  assert.equal(summary(records, events, {}, "tools").verified, false);
+  for (const part of records) {
+    assert.equal(completeStage("tools", events, records.filter(m => m !== part)), false);
+    assert.equal(completeStage("tools", events, [...records, part]), false);
+  }
+  for (const change of [{ phase: "blocked" }, { modelMatch: false }, { dispatch: 2 }])
+    assert.equal(completeStage("tools", events, [{ ...records[0], ...change }, ...records.slice(1)]), false);
+  assert.equal(completeStage("tools", events, [...records].reverse()), false);
+  assert.equal(completeStage("tools", events, records.map(m => m.phase === "response" ? { ...m, ok: false } : m)), false);
+  assert.equal(completeStage("tools", events, records.map(m => m.type ? { ...m, dispatch: 0 } : m)), false);
+  assert.equal(completeStage("completion", events, records), false);
 });
 
 test("failed follow-up never inherits the prior pick or implies no send", async () => {

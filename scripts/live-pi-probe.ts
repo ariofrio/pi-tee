@@ -1,4 +1,6 @@
-import type { Provider } from "@earendil-works/pi-ai/compat";
+import { writeSync } from "node:fs";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AssistantMessageEventStream, Model, Provider, StreamOptions } from "@earendil-works/pi-ai/compat";
 import type { ProviderReport, UpstreamCause } from "pi-tee-core";
 import { matchesTinfoilDispatch, type Stage } from "./live-pi-routes.js";
 export type { Stage };
@@ -38,9 +40,20 @@ function terminal(message: Event) {
   return message.stopReason === "error" ? allowed(errors, message.errorMessage) : allowed(stops, message.stopReason);
 }
 
+type Integration = { provider: Provider<"openai-completions">; getReport?(): ProviderReport };
+
+export function registerTinfoilProbe(pi: ExtensionAPI, integration: Integration) {
+  const probe = observeTinfoil(integration, record => writeSync(3, JSON.stringify(record) + "\n"),
+    { provider: "tinfoil", model: process.env.PI_TEE_LIVE_MODEL, stage: process.env.PI_TEE_LIVE_STAGE });
+  pi.registerProvider(probe.provider);
+  pi.on("tool_execution_start", probe.toolStart);
+  pi.on("tool_execution_end", probe.toolEnd);
+  pi.on("after_provider_response", probe.headers);
+}
+
 // The pinned provider clears its previous decisions synchronously on entry.
 // A missing reset or overlapping invocation makes the shared report ambiguous.
-export function observeTinfoil(integration: { provider: Provider<"openai-completions">; getReport(): ProviderReport },
+export function observeTinfoil(integration: Integration,
   emit: (record: Event) => void, pin: { provider: string; model?: string; stage?: string }) {
   let serial = 0, active = false, ambiguous = false;
   let tool: { id: string; phase: "requested" | "running" | "complete" } | undefined;
@@ -56,7 +69,10 @@ export function observeTinfoil(integration: { provider: Provider<"openai-complet
     else ambiguous = true;
   }
   function toolEnd(event: Event) {
-    if (tool?.phase === "running" && matchesTool(event) && event.isError === false) tool.phase = "complete";
+    const content = event.result?.content;
+    if (tool?.phase === "running" && matchesTool(event) && event.isError === false &&
+        Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && content[0].text === "echo:pi-tee-π")
+      tool.phase = "complete";
     else ambiguous = true;
   }
   function headers(event: Event) {
@@ -65,12 +81,14 @@ export function observeTinfoil(integration: { provider: Provider<"openai-complet
     const dispatch = responseHook && event.headers === responseHook.headers ? responseHook.dispatch : 0;
     emit({ type: "live_response_headers", dispatch, ok: event.status === 200 });
   }
-  const wrap = (run: typeof integration.provider.streamSimple): typeof run => (model, context, options) => {
+  type Stream = (model: Model<"openai-completions">, context: Parameters<typeof integration.provider.streamSimple>[1],
+    options?: StreamOptions) => AssistantMessageEventStream;
+  const wrap = (run: Stream): Stream => (model, context, options) => {
     const dispatch = ++serial;
     // Both stream entry points share this budget. Payload hooks run too late:
     // even --no-tools can produce a Pi follow-up for an unsolicited call.
     const modelMatch = !!pin.model && provider.id === pin.provider && model.provider === pin.provider && model.id === pin.model &&
-      provider.getModels().some(item => item.provider === pin.provider && item.id === pin.model);
+      provider.getModels().filter(item => item.provider === pin.provider && item.id === pin.model).length === 1;
     const followUp = dispatch === 2 && pin.stage === "tools" && tool?.phase === "complete";
     if (!modelMatch || !["completion", "tools", "reasoning", "cancel"].includes(pin.stage ?? "") ||
         ambiguous || active || (dispatch !== 1 && !followUp)) {
@@ -81,7 +99,7 @@ export function observeTinfoil(integration: { provider: Provider<"openai-complet
     active = true;
     let reset = false;
     function snapshot(report?: ProviderReport) {
-      const decisions = reset && !ambiguous ? (report ?? integration.getReport()).routeDecisions : undefined;
+      const decisions = reset && !ambiguous ? (report ?? integration.getReport?.())?.routeDecisions : undefined;
       if (decisions?.length !== 1) return { pick: "unknown" };
       const d = decisions[0]!;
       if (d.picked === false) return { pick: "none" };
@@ -105,9 +123,9 @@ export function observeTinfoil(integration: { provider: Provider<"openai-complet
         finally { responseHook = undefined; }
       },
     });
-    const initial = integration.getReport();
-    reset = initial.routeDecisions === undefined;
-    const clear = initial.upstream === undefined;
+    const initial = integration.getReport?.();
+    reset = !!initial && initial.routeDecisions === undefined;
+    const clear = initial?.upstream === undefined;
     void stream.result().then(message => {
       if (dispatch === 1 && pin.stage === "tools" && message.stopReason === "toolUse") {
         const calls = message.content.filter(part => part.type === "toolCall");
@@ -115,7 +133,7 @@ export function observeTinfoil(integration: { provider: Provider<"openai-complet
         if (calls.length === 1 && call?.name === "synthetic_echo" && typeof call.id === "string" && call.id && expectedArgs(call.arguments))
           tool = { id: call.id, phase: "requested" };
       }
-      const report = reset && !ambiguous ? integration.getReport() : undefined;
+      const report = reset && !ambiguous ? integration.getReport?.() : undefined;
       const causes = report?.upstream;
       const cause = Array.isArray(causes) && causes.length === 1 ? causes[0] : undefined;
       const decision = snapshot(report);
@@ -131,10 +149,38 @@ export function observeTinfoil(integration: { provider: Provider<"openai-complet
     return stream;
   };
   const { provider } = integration;
-  return { provider: { ...provider, stream: wrap(provider.stream), streamSimple: wrap(provider.streamSimple) }, toolStart, toolEnd, headers };
+  const guarded: Integration["provider"] = { ...provider, stream: wrap(provider.stream), streamSimple: wrap(provider.streamSimple) };
+  return { provider: guarded, toolStart, toolEnd, headers };
 }
 
 type Flags = { timeout?: boolean; overflow?: boolean; truncated?: boolean; malformed?: boolean; childFailed?: boolean };
+
+function orderedDispatch(metadata: Event[], i: number) {
+  return ["start", "request", "response", "headers", "end"].every((phase, j) => {
+    const record = metadata[5 * i + j];
+    return record?.dispatch === i + 1 && (phase === "headers"
+      ? record.type === "live_response_headers" && record.phase === undefined && record.ok === true
+      : record.phase === phase && record.type === undefined);
+  });
+}
+
+function completeDispatch(stage: Stage, metadata: Event[], i: number, result: string) {
+  const expected = stage === "cancel" ? "aborted" : stage === "tools" && !i ? "toolUse" : "stop";
+  const response = metadata[5 * i + 2];
+  return orderedDispatch(metadata, i) && metadata[5 * i]?.modelMatch === true &&
+    response?.ok === true && response.status === "2xx" && metadata[5 * i + 4]?.terminal === expected &&
+    result === expected;
+}
+
+// Functional evidence says nothing about route qualification. The default
+// extension and isolated candidate do not expose a pinned route report.
+export function completeStage(stage: Stage, events: Event[], metadata: Event[]) {
+  const assistants = events.filter(e => e.type === "message_end" && e.message?.role === "assistant");
+  const budget = stage === "tools" ? 2 : 1;
+  return assistants.length === budget && metadata.length === budget * 5 &&
+    events.filter(e => e.type === "tool_execution_end").length === budget - 1 &&
+    assistants.every((e, i) => completeDispatch(stage, metadata, i, terminal(e.message)));
+}
 
 // Re-project even the private metadata pipe. Neither assertions nor diagnostics
 // may serialize rejected records, terminal messages, provider fields or IDs.
@@ -149,9 +195,7 @@ export function summarizeProbe(stage: Stage, route: "tinfoil-direct" | "tinfoil-
   const clean = !Object.values(flags).some(Boolean);
   const budget = stage === "tools" ? 2 : 1;
   let priorComplete = true;
-  let verified = clean && assistants.length === size && size === budget
-    && tools === Number(stage === "tools") && metadata.length === size * 5
-    && [starts, requests, responses, headers.length, count("end")].every(n => n === size);
+  let verified = clean && completeStage(stage, events, metadata);
   const dispatches = Array.from({ length: size }, (_, i) => {
     const parts = metadata.filter(m => m.dispatch === i + 1);
     const picks = parts.filter(m => ["request", "response", "end"].includes(m.phase));
@@ -161,20 +205,13 @@ export function summarizeProbe(stage: Stage, route: "tinfoil-direct" | "tinfoil-
     const response = parts.find(m => m.phase === "response");
     const end = parts.find(m => m.phase === "end");
     const result = terminal(assistants[i]?.message ?? {});
-    const expected = stage === "cancel" ? "aborted" : stage === "tools" && !i ? "toolUse" : "stop";
     const modelMatch = parts[0]?.modelMatch === true;
-    const ordered = ["start", "request", "response", "headers", "end"].every((phase, j) => {
-      const record = metadata[5 * i + j];
-      return record?.dispatch === i + 1 && (phase === "headers"
-        ? record.type === "live_response_headers" && record.ok === true : record.phase === phase);
-    });
-    const complete = modelMatch && ordered && pick === "verified" && response?.ok === true && response.status === "2xx" &&
-      result === expected && end?.terminal === result;
+    const complete = pick === "verified" && completeDispatch(stage, metadata, i, result);
     verified &&= complete;
     // A rejection can precede payload or response hooks. Only attribute a
     // status to a complete, unambiguous failure trace, never a successful turn.
     const failureTrace = pick === "none" ? parts.length === 2 :
-      pick === "verified" && (parts.length === 3 && parts[1]?.phase === "request" || parts.length === 5 && ordered);
+      pick === "verified" && (parts.length === 3 && parts[1]?.phase === "request" || parts.length === 5 && orderedDispatch(metadata, i));
     const upstream = allowed(statuses, end?.upstream);
     const status = end?.upstreamHttp;
     const upstreamHttp = clean && priorComplete && modelMatch && failureTrace && i < budget &&

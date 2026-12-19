@@ -1,5 +1,5 @@
 import { REPLICA_SEAL, type Replica } from "./replica.js";
-import { WORKER_HOST, WORKER_MODELS, v3Model } from "./worker-profile.js";
+import { classicRepo, requireV3Dispatch, WORKER_HOST, v3Model } from "./worker-profile.js";
 import { randomBytes } from "node:crypto";
 import {
   limitResponseBody, MAX_ENCRYPTED_RESPONSE_BYTES, MAX_RESPONSE_BYTES,
@@ -19,16 +19,17 @@ export const TINFOIL_GATEWAY_BASE_URL = "https://inference-gateway.tinfoil.sh/v1
 /** One sealed dispatch; a 412 or any other error is terminal, with no resend. */
 export async function openEncryptedGatewayTransport(signal: AbortSignal, target: string | Replica, keys: { hpke: string }, model: string, expiresAt: number, wireFetch?: typeof globalThis.fetch): Promise<SdkTransport> {
   const host = typeof target === "string" ? target : target.seal;
-  if (typeof host !== "string" || !WORKER_MODELS.includes(model) || (typeof target === "string"
-    ? !WORKER_HOST.test(host) : !v3Model(model) || target.model !== model || !REPLICA_SEAL.test(host)))
+  if (typeof host !== "string" || typeof model !== "string" || (typeof target === "string"
+    ? !classicRepo(model, true) || !WORKER_HOST.test(host) : !v3Model(model) || target.model !== model || !REPLICA_SEAL.test(host)))
     throw new TeeError("TEE_REQUEST_REJECTED");
+  if (typeof target !== "string") requireV3Dispatch(model);
   const endpoint = `${TINFOIL_GATEWAY_BASE_URL}/chat/completions`;
   return openEncryptedTransport(signal, keys.hpke, endpoint, TINFOIL_GATEWAY_BASE_URL, wireFetch ?? webPkiTlsFetch(endpoint, expiresAt), expiresAt, {
     "x-tinfoil-seal": host, "x-tinfoil-model": model, "x-tinfoil-enclave-url": `https://${host}`,
-  });
+  }, typeof target === "string" ? undefined : model);
 }
 
-async function openEncryptedTransport(signal: AbortSignal, hpke: string, endpoint: string, baseUrl: string, fetch: typeof globalThis.fetch, expiresAt?: number, routingHeaders?: Record<string, string>): Promise<SdkTransport> {
+async function openEncryptedTransport(signal: AbortSignal, hpke: string, endpoint: string, baseUrl: string, fetch: typeof globalThis.fetch, expiresAt?: number, routingHeaders?: Record<string, string>, replicaModel?: string): Promise<SdkTransport> {
   const { Identity } = await import("ehbp");
   const identity = await Identity.fromPublicKeyHex(hpke);
   const addressed = `${baseUrl}/chat/completions`;
@@ -53,6 +54,7 @@ async function openEncryptedTransport(signal: AbortSignal, hpke: string, endpoin
     }));
     if (!encrypted.context) throw new TeeError("TEE_REQUEST_REJECTED");
     requestSignal.throwIfAborted();
+    if (replicaModel !== undefined) requireV3Dispatch(replicaModel);
     if (expiresAt !== undefined && Date.now() >= expiresAt) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
     const wire = await fetch(encrypted.request);
     if (wire.status !== 200) {

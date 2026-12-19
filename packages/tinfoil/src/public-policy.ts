@@ -4,7 +4,7 @@ import { SNP_FIRMWARE } from "./snp-measurement.js";
 import { TDX_SVN_FLOOR, TDX_COLLATERAL_FLOOR, NVIDIA_ARTIFACTS } from "pi-tee-core";
 import { WASM_ARTIFACTS } from "./wasm-artifacts.js";
 import { CERTIFICATE_CHAINS, REQUIRED_CLAIMS, WORKER_HOST } from "./worker-appraisal.js";
-import { CLASSIC_MODELS, V3_DISPATCH_ENABLED } from "./worker-profile.js";
+import { CLASSIC_MODELS, V3_GATEWAY_QUALIFICATION } from "./worker-profile.js";
 
 // Authority/rule identity, not a catalog of deployment digests. The local
 // installation's executable/dependency inventory remains a separate contract.
@@ -48,7 +48,7 @@ const authorityPolicy = {
     requiredClaims: REQUIRED_CLAIMS, certificateChains: CERTIFICATE_CHAINS },
   localArtifacts: { ...NVIDIA_ARTIFACTS, ...WASM_ARTIFACTS },
   runtime: ["tinfoil-vllm-v1", "tinfoil-vllm-v2"],
-  v3: { dispatch: V3_DISPATCH_ENABLED, config: "complete released file under model-configs, RFC 8785", guest: "+gpu IGVM",
+  v3: { gatewayOnly: V3_GATEWAY_QUALIFICATION, config: "complete released file under model-configs, RFC 8785", guest: "+gpu IGVM",
     freshness: "pinned registry receipt veto only, config + runtime + platform + CPU expiry", isolation: 3 },
   engineEntrypoints: ["vllm serve", "/opt/tinfoil/inference-sidecar vllm serve"],
   softwareContract: "public publishers preserve private per-boot keys, immutable runtime/model roots, closed engine egress and the NVIDIA protected channel/reset contract",

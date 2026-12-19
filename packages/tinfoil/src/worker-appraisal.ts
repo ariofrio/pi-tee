@@ -1,12 +1,12 @@
 import { randomBytes } from "node:crypto";
-import { checkGpuAppraisal as checkGpuPolicy, rateGpuAppraisal, runNvidiaVerifier, runNrasVerifier, parsePolicy, TeeError, fetchUpstream, readBoundedBody, type SecurityPolicy, type RouteSecurity } from "pi-tee-core";
+import { assessRoute, checkGpuAppraisal as checkGpuPolicy, rateGpuAppraisal, runNvidiaVerifier, runNrasVerifier, parsePolicy, TeeError, fetchUpstream, readBoundedBody, type SecurityPolicy, type RouteSecurity } from "pi-tee-core";
 import { GPU_POLICIES } from "./gpu-policy.js";
 import { verifyPublicBuildArtifacts } from "./public-build.js";
 import { assessGuestConfinement, guestSourceNow, type loadGuestSource } from "./guest-confinement.js";
 export { CERTIFICATE_CHAINS, REQUIRED_CLAIMS } from "pi-tee-core";
 
-import { classicRepo, INFERENCE_REPO, V3_DISPATCH_ENABLED, WORKER_HOST, v3Model } from "./worker-profile.js";
-import { replicaPicker } from "./replica.js";
+import { classicRepo, INFERENCE_REPO, requireV3Gateway, V3_GATEWAY_QUALIFICATION, WORKER_HOST, v3Model } from "./worker-profile.js";
+import { replicaPicker, ReplicaPolicyRejection } from "./replica.js";
 import { verifyV3Artifacts } from "./v3-artifacts.js";
 export { WORKER_HOST };
 
@@ -38,6 +38,8 @@ type WorkerKeys = { tls: string; hpke: string; security: RouteSecurity; publicBu
 export async function appraiseWorker(options: WorkerOptions & { host: string }): Promise<WorkerKeys> {
   const classic = classicRepo(options.model, !!options.attestationRelay);
   requireCondition((classic || v3Model(options.model)) && WORKER_HOST.test(options.host), "TEE_REQUEST_REJECTED");
+  requireCondition(options.expectedV3 !== true, "TEE_ENVELOPE_REJECTED");
+  requireCondition(classic, "TEE_V3_QUALIFICATION_PENDING");
   const challengeAt = Date.now();
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(240000)]);
   signal.throwIfAborted();
@@ -49,8 +51,21 @@ export async function appraiseWorker(options: WorkerOptions & { host: string }):
   return appraiseEnvelope({ ...options, raw, nonce, challengeAt, signal, classic });
 }
 
-export function gatewayReplicas(model: string, policy: SecurityPolicy) {
-  return replicaPicker(model, evidence => appraiseEnvelope({ ...evidence, expectedV3: true, policy }));
+export function gatewayReplicas(model: string, policy: SecurityPolicy, dispatch = false) {
+  requireV3Gateway(model, policy, dispatch);
+  // The caller can require more, never less. In particular, the checked
+  // ratings policy permits H2/G2; do not settle for either or return its keys.
+  const strict = parsePolicy(V3_GATEWAY_QUALIFICATION.policy);
+  const pick = replicaPicker(model, async evidence => {
+    const keys = await appraiseEnvelope({ ...evidence, expectedV3: true, policy: strict });
+    requireV3Gateway(model, policy, dispatch);
+    requireCondition(assessRoute(policy, keys.security).accepted, "TEE_POLICY_ROUTE_REJECTED");
+    return keys;
+  });
+  return async (signal: AbortSignal, deadline?: number) => {
+    requireV3Gateway(model, policy, dispatch);
+    return pick(signal, deadline);
+  };
 }
 
 async function appraiseEnvelope(options: WorkerOptions & {
@@ -59,6 +74,12 @@ async function appraiseEnvelope(options: WorkerOptions & {
   const { raw, nonce, challengeAt, signal, classic } = options;
   const envelope = JSON.parse(raw);
   const policy = options.policy ?? parsePolicy();
+  const v3 = envelope?.collateral_format === "https://tinfoil.sh/predicate/attestation-collaterals/v3";
+  requireCondition(options.expectedV3 === undefined || options.expectedV3 === v3, "TEE_ENVELOPE_REJECTED");
+  if (v3) {
+    requireCondition(options.host === undefined && !options.attestationRelay, "TEE_V3_QUALIFICATION_PENDING");
+    requireV3Gateway(options.model, policy);
+  }
   const verifyGpus = options.verifyGpus ?? runNvidiaVerifier;
   // NVIDIA's local verifier appraises the GPU section while the build chain
   // authenticates it through the CPU report. Its verdict is read only after
@@ -78,11 +99,8 @@ async function appraiseEnvelope(options: WorkerOptions & {
     }
   }
   try {
-    const v3 = envelope?.collateral_format === "https://tinfoil.sh/predicate/attestation-collaterals/v3";
-    requireCondition(options.expectedV3 === undefined || options.expectedV3 === v3, "TEE_ENVELOPE_REJECTED");
-    const repo = v3 ? (v3Model(options.model) && INFERENCE_REPO) : classic;
+    const repo = v3 ? INFERENCE_REPO : classic;
     requireCondition(repo, "TEE_ENVELOPE_REJECTED");
-    if (v3 && policy.verifier === "nras") throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     const request = { raw, nonce, signal, repo, checkTime: options.checkTime, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current" };
     const build = v3 ? await verifyV3Artifacts({ ...request, model: options.model, claimedTag: options.claimedTag })
       : await (options.verifyArtifacts ?? verifyPublicBuildArtifacts)(request);
@@ -114,6 +132,8 @@ async function appraiseEnvelope(options: WorkerOptions & {
         await (pending ?? verifyGpus({ evidence, nonce, signal, collateralOrigin: options.nvidiaCollateralOrigin }));
       rating = rateGpuAppraisal(GPU_POLICIES, checked, evidence, nonce, count, { cpuFresh: true, completeCoverage: true, cpuHash: true });
     }
+    if (v3 && rating.gpu === 2) throw new ReplicaPolicyRejection("TEE_GPU_POLICY_REJECTED");
+    if (v3) requireCondition(rating.gpu === 1, "TEE_GPU_POLICY_REJECTED");
     const isolationCriteria = v3 ? undefined : assessGuestConfinement({ blobs: guestSource(), profile: build.runtimeConfig.profile });
     signal.throwIfAborted();
     const keys = JSON.parse(Buffer.from(envelope.crypto_material, "base64").toString("utf8")).items;
@@ -126,17 +146,16 @@ async function appraiseEnvelope(options: WorkerOptions & {
     const expiresAt = Math.min(checkedAt + 60000, challengeAt + 300000,
       v3 ? Date.parse(build.expiresAt) : Math.min(Date.parse(build.codeFreshness), Date.parse(build.platformFreshness)) + 7 * 86400000);
     requireCondition(Number.isSafeInteger(expiresAt) && expiresAt > checkedAt, "TEE_PUBLIC_SESSION_REJECTED");
-    // This is a release gate, not a policy toggle. No path (including
-    // gpu=unchecked) may dispatch before GPU integration and independent review.
-    if (v3 && !V3_DISPATCH_ENABLED) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
-    return { tls: tls.data, hpke: hpke.data, security: {
-      workerGeneration: v3 ? "v3" : "classic",
+    const security: RouteSecurity = {
+      workerGeneration: v3 ? "v3" : "classic", ...(v3 && { requiresLocalGpuAppraisal: true }),
       route: options.host === undefined ? "tinfoil-gateway" : "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: build.hostLevel, gpu: rating.gpu, egress: 2, build: 3, review: 3, isolationCriteria,
       observed: [options.host ?? "Gateway-selected v3 replica.", `${build.platform}; ${count} GPUs declared by the authenticated release.`, ...rating.observed,
         ...(build.hostLevel === 2 ? ["AMD firmware is below local floors; authenticated publisher minima and production restrictions still passed."] : []),
         "Intel OutOfDate TDX workers are unavailable under every policy: the pinned verifier rejects them during authentication.",
         "Tinfoil handling commitments have not been reviewed."],
-    }, publicBuild: {
+    };
+    if (v3) requireCondition(assessRoute(policy, security).accepted, "TEE_POLICY_ROUTE_REJECTED");
+    return { tls: tls.data, hpke: hpke.data, security, publicBuild: {
       checkedAt, expiresAt, workloadDigest: build.digest, platformDigest: build.platformDigest,
       cvmManifestDigest: build.cvmManifestDigest, imageDigest: build.containerBuild.imageDigest, configDigest: build.runtimeConfig.configDigest,
       platform: build.platform, gpus: count,

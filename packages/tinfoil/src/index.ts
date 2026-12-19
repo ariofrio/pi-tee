@@ -4,7 +4,7 @@ import {
 } from "pi-tee-core";
 import { appraiseDirectCandidates, openRatedPublicWorkerTransport, type WorkerSelection } from "./public-session.js";
 import { appraiseGatewayCandidates, GATEWAY_LIMITATIONS, openRatedGatewayTransport } from "./gateway.js";
-import { classicRepo, WORKER_MODELS, V3_DISPATCH_ENABLED } from "./worker-profile.js";
+import { WORKER_MODELS } from "./worker-profile.js";
 import { PUBLIC_BUILD_PROFILE_ENABLED } from "./public-policy.js";
 import { openRatedRouterTransport, ROUTER_POTENTIAL, type RouterSeams } from "./router.js";
 import { parseTinfoilCatalog, TINFOIL_BASE_URL } from "./catalog.js";
@@ -13,7 +13,7 @@ export { parseTinfoilCatalog, TINFOIL_BASE_URL } from "./catalog.js";
 export const TINFOIL_ASSUMPTIONS = [
   "Local OS, clock, Pi/runtime, enabled extensions/hooks/tools, locked dependencies and hash-checked verifier modules are trusted.",
   "Intel, AMD and NVIDIA are trusted as manufacturers. Evidence and route-wide levels are established for each request, including hidden plaintext components.",
-  "V3 worker admission is pending live qualification and independent review. Catalog visibility is not permission to dispatch.",
+  "V3 is gateway-only on Node 26.15.0 Linux x64 with locked Pi 1.0.4 for complete qualified suites. It requires fresh local H1/G1 even under flexible policies. Catalog visibility is not permission to dispatch.",
   "Admitted public publishers are trusted for release correctness; B3 uses GitHub hosted workflows and Sigstore, without independent reproduction or per-release review.",
   "Direct transport binds keys before credentials/body and sends once. Gateway uses WebPKI TLS to an unattested billing host that receives the API key, model and headers; bodies are sealed to the appraised worker. A 412 is terminal, with no resend. Router transport also binds the freshly appraised router's keys and sends once; the router can read plaintext and selects unappraised workers.",
   "API credentials and authorization metadata reach Tinfoil. Whole-Pi-session protection remains unestablished.",
@@ -33,18 +33,14 @@ export function createTinfoilProvider(options: {
   }
   const route = options.route ?? "auto";
   if (!["auto", "router", "direct", "direct-public", "gateway"].includes(route)) throw new TeeError("TEE_ROUTE_INVALID");
-  const requiredGeneration = options.requiredGeneration;
+  const { requiredGeneration } = options;
   if (requiredGeneration !== undefined && ((route !== "direct" && route !== "gateway") ||
       (requiredGeneration !== "v3" && requiredGeneration !== "classic"))) throw new TeeError("TEE_ROUTE_INVALID");
   const publicPotential = { route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1 as const, host: 1 as const, gpu: 1 as const, egress: 2 as const, build: 3 as const, review: 3 as const, observed: [] };
-  // Only dispatch supplies remainingMs. Ratings must still measure gated
-  // routes. Bound selection separately so it cannot abort an owned stream.
+  // Only dispatch supplies remainingMs. Bound selection separately so it cannot abort an owned stream.
   type WorkerRequest = { signal: AbortSignal; model: { id: string }; policy: SecurityPolicy; remainingMs?: number; callerDeadline?: number };
-  function selection({ model, policy, remainingMs, callerDeadline }: WorkerRequest, direct: boolean): WorkerSelection {
+  function selection({ policy, remainingMs, callerDeadline }: WorkerRequest, direct: boolean): WorkerSelection {
     if (remainingMs === undefined) return { dispatch: false, requiredGeneration };
-    if (!V3_DISPATCH_ENABLED && !classicRepo(model.id, !direct)) {
-      throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
-    }
     // A pin gets the full remainder. Auto reserves a share for each later
     // eligible route and the send, without moving the caller's cutoff.
     const now = performance.now();

@@ -1,11 +1,11 @@
 import { randomInt } from "node:crypto";
 import { connect as netConnect } from "node:net";
 import { assessRoute, compareRoutes, parsePolicy, withAbort, RouteRejection, TeeError, type SecurityPolicy, type PublicBuildProfile, type PublicRouteCandidate, type SdkTransport } from "pi-tee-core";
-import { REPLICA_PICK_MS, ReplicaCpuRejection, type Replica, type replicaPicker } from "./replica.js";
+import { REPLICA_PICK_MS, ReplicaPolicyRejection, type Replica, type replicaPicker } from "./replica.js";
 import { openEncryptedWorkerTransport } from "./direct.js";
 import { PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, PUBLIC_BUILD_PROFILE_ID } from "./public-policy.js";
 import { appraiseWorker } from "./worker-appraisal.js";
-import { classicRepo, INFERENCE_REPO, V3_DISPATCH_ENABLED, WORKER_MODELS } from "./worker-profile.js";
+import { classicRepo, WORKER_MODELS } from "./worker-profile.js";
 import { discoverTinfoilWorkers } from "./worker-discovery.js";
 
 // Requests address this canonical endpoint; the transport dials only the
@@ -14,7 +14,7 @@ export const PUBLIC_BUILD_BASE_URL = "https://direct-worker.tinfoil.invalid/v1";
 const MAX_WORKER_ATTEMPTS = 8;
 // Untrusted ordering hint only: the last host that passed is tried first.
 const lastHealthy = new Map<string, string>();
-// appraisal=reuse only: a later request under the same route, model and policy
+// Classic appraisal=reuse only: a later request under the same route, model and policy
 // may reuse an accepted appraisal until shortly before its admission expiry.
 // Reuse never extends that expiry. An appraisal becomes reusable only after its
 // dispatch reads a response body to a clean end with every frame authenticated,
@@ -91,7 +91,7 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
     const generation = keys.security.workerGeneration;
     if ((requiredGeneration !== undefined && generation !== requiredGeneration) ||
         (replica ? scope !== "tinfoil-gateway" || keys.security.route !== scope || replica.model !== model || generation !== "v3"
-          : scope === "tinfoil-gateway" && generation === "v3"))
+          : generation === "v3"))
       throw new TeeError("TEE_ENVELOPE_REJECTED");
   };
   const signal = budget ? AbortSignal.any([parent, budget.signal]) : parent;
@@ -106,7 +106,8 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
     if (outOfTime()) throw new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
   };
   checkSelection();
-  const reuseKey = scope !== undefined && policy.appraisal === "reuse" ? JSON.stringify([scope, model, { ...policy, warnings: undefined }]) : undefined;
+  const reuseKey = scope !== undefined && policy.appraisal === "reuse" && requiredGeneration !== "v3" &&
+    classicRepo(model, scope === "tinfoil-gateway") ? JSON.stringify([scope, model, { ...policy, warnings: undefined }]) : undefined;
   // Looking at a cached worker must not consume it. Claim atomically only
   // after the final comparison; never reuse a lease from a later generation.
   const offer = (entry: Worker, keys = entry.keys, cached = false) => {
@@ -123,13 +124,13 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
       return (complete: boolean) => {
         if (settled) return;
         settled = true;
-        if (complete && reuseKey !== undefined) reusable.set(reuseKey, { ...entry });
+        if (complete && reuseKey !== undefined && !entry.replica) reusable.set(reuseKey, { ...entry });
       };
     } };
   };
   for (const [key, entry] of reusable) if (Date.now() >= entry.keys.publicBuild.expiresAt - REUSE_MARGIN_MS) reusable.delete(key);
   const stored = reuseKey === undefined ? undefined : reusable.get(reuseKey);
-  if (stored) {
+  if (stored && !stored.replica) {
     checkSelection();
     checkGeneration(stored);
     const checkedAt = new Date(stored.keys.publicBuild.checkedAt).toISOString();
@@ -139,10 +140,12 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
   }
   let claimedTag: string | undefined, expectedV3: boolean | undefined;
   const discover = deps.discover ?? (async (model: string, signal: AbortSignal) => {
-    const workers = await discoverTinfoilWorkers({ model, repository: classicRepo(model) ?? INFERENCE_REPO, signal });
+    const repository = classicRepo(model);
+    if (!repository || requiredGeneration === "v3") throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
+    const workers = await discoverTinfoilWorkers({ model, repository, signal });
     claimedTag = workers[0]?.claimedTag;
     expectedV3 = workers[0]?.project !== undefined;
-    if (deps.dispatch && expectedV3 && !V3_DISPATCH_ENABLED) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
+    if (expectedV3) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     return workers.map(candidate => candidate.host);
   });
   const reachable = deps.reachable ?? reachableHosts;
@@ -205,7 +208,7 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
     } catch (error) {
       checkCaller();
       if (outOfTime() || performance.now() >= cutoff) break;
-      if (typeof source === "function" && !(error instanceof ReplicaCpuRejection)) {
+      if (typeof source === "function" && !(error instanceof ReplicaPolicyRejection)) {
         terminal = error instanceof TeeError ? error : new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
         break;
       }
@@ -311,7 +314,7 @@ export const PUBLIC_BUILD_PROFILE: PublicBuildProfile = Object.freeze({
     "Local OS, clock, Pi/runtime, enabled extensions/hooks/tools, locked dependencies and the hash-checked WebAssembly CPU-helper/NVIDIA verifier modules are trusted.",
     "Intel TDX and AMD SEV-SNP manufacturer roots, hardware/firmware, signed collateral and revocation authenticate fresh CPU-bound device bytes and endpoint keys. Only production machine policies are accepted. TDX requires UpToDate appraisal and local floors; SEV-SNP requires firmware and microcode with the fixes from AMD-SB-3019, 3020, 3027, 3059 and 3061 for the reported CPU, AMD's CRL, a non-debug, non-migratable VMPL0 guest and the pinned tinfoilsh/edk2 OVMF in the recomputed launch digest.",
     "NVIDIA device/reference roots, fresh OCSP, signed golden references and the authenticated protected mode (SPT for one GPU, Blackwell MPT for several) are trusted with the manufacturer's protected-transfer/reset contract; local version floors constrain upgrades.",
-    "V3 requires a complete released model config and separately authenticated guest, engine, platform and freshness receipts. V3 dispatch awaits GPU qualification and independent review.",
+    "V3 requires a complete released model config and separately authenticated guest, engine, platform and freshness receipts. V3 is not available on this direct route.",
     "Those accepted publishers are trusted for correct measurements, safe dependency selection, private per-boot keys, immutable runtime/model inputs, closed engine egress and preserved GPU-channel/reset behavior. The engine image runs vLLM, optionally behind Tinfoil's inference-sidecar proxy, which also sees plaintext.",
     "OCI build/source claims inherit the workload publisher's release endorsement. Independent rebuilds and per-release source review are outside this policy.",
     "Tinfoil receives API credentials and host/path/domain metadata for authorization/billing, controls availability and chooses which advertised worker is reachable. The serving contract declares all plaintext/key-capable guest processes and constrained operator inputs.",

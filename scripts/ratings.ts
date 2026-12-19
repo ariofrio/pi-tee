@@ -20,7 +20,7 @@ const permissive = "trust-provider-and-host";
 // sample alone could never establish Tier 1, even on a G1 worker.
 const checked = "trust-provider-and-host,host=outdated-firmware,gpu=gaps";
 
-function tightestPolicy(security: RouteSecurity, potential: RouteSecurity) {
+function tightestPolicy(security: RouteSecurity, potential: RouteSecurity, weakest: string) {
   for (const position of POSITIONS) {
     const defaults = parsePolicy(position);
     const settings: string[] = [position];
@@ -40,7 +40,7 @@ function tightestPolicy(security: RouteSecurity, potential: RouteSecurity) {
       if (!(error instanceof TeeError && error.code === "TEE_POLICY_INVALID")) throw error;
     }
   }
-  return permissive;
+  return weakest;
 }
 
 function failure(error: unknown, fallback = "TEE_ATTESTATION_REJECTED") {
@@ -82,9 +82,11 @@ async function sample(provider: string, model: string, route: RatingsCatalog["ro
     const signal = AbortSignal.timeout(600_000);
     try {
       const { security, checkedAt } = await route.appraise(model, mode, signal);
-      if (!qualifies(permissive, security)) throw new RouteRejection(security);
+      if (!qualifies(mode, security)) throw new RouteRejection(security);
+      const mostPermissivePolicy = qualifies(permissive, security) ? permissive : qualifies(checked, security) ? checked : null;
+      if (!mostPermissivePolicy) throw new RouteRejection(security);
       return { ...identity, levels: levels(security), admitted: true, tier1: qualifies(DEFAULT_POLICY, security),
-        tightestPolicy: tightestPolicy(security, route.potential), mostPermissivePolicy: permissive,
+        tightestPolicy: tightestPolicy(security, route.potential, mostPermissivePolicy), mostPermissivePolicy,
         evidenceAt: new Date(checkedAt).toISOString(), checkedAt: new Date().toISOString(), policy: mode, error: null, attempts };
     } catch (error) {
       const detail = failure(signal.aborted ? new TeeError("TEE_REQUEST_ABORTED") : error);

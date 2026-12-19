@@ -10,10 +10,10 @@ export const REPLICA_SEAL = /^(?![0-9]+$|0x[0-9a-f]*$|localhost$)[a-z0-9](?:[a-z
 export type Replica = Readonly<{ seal: string; model: string }>;
 type Evidence = { model: string; signal: AbortSignal; raw: string; nonce: string; challengeAt: number; checkTime: () => void };
 
-// Only the normal CPU-policy verdict is unambiguously local to this pick.
-// In particular the Go helper also maps internal failures to bad envelopes.
-export class ReplicaCpuRejection extends TeeError {
-  constructor() { super("TEE_CPU_POLICY_REJECTED"); }
+// Only a normal CPU-policy verdict or authenticated G2 is worker-local.
+// Bad envelopes and G3 can also represent systemic failures.
+export class ReplicaPolicyRejection extends TeeError {
+  constructor(code: "TEE_CPU_POLICY_REJECTED" | "TEE_GPU_POLICY_REJECTED") { super(code); }
 }
 
 // One request-local sequence. Only an appraised key authorizes encryption;
@@ -73,9 +73,10 @@ export function replicaPicker(model: string, verify: (evidence: Evidence) => Ret
       keys = await withAbort(verify({ model, raw, signal, nonce, challengeAt, checkTime }), signal);
     } catch (error) {
       checkTime();
+      if (error instanceof ReplicaPolicyRejection) stopped = false;
       if (error instanceof TeeError && error.code === "TEE_CPU_POLICY_REJECTED" && !error.upstream && !error.cause) {
         stopped = false;
-        throw new ReplicaCpuRejection();
+        throw new ReplicaPolicyRejection("TEE_CPU_POLICY_REJECTED");
       }
       throw error;
     }

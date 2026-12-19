@@ -13,6 +13,22 @@ const model: Model<"openai-completions"> = { id: "m", provider: "test", name: "M
 
 const direct: RouteSecurity = { route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: 1, gpu: 1, egress: 2, build: 3, review: 3, observed: [] };
 const genoa = { ...direct, host: 2 as const };
+test("a local GPU appraisal requirement survives composition without changing unmarked routes", () => {
+  const marked = { ...direct, requiresLocalGpuAppraisal: true as const };
+  const unchecked = parsePolicy("trust-provider-and-host");
+  const remote = parsePolicy("public-builds,egress=metadata,verifier=nras");
+  const checked = parsePolicy("trust-provider-and-host,host=outdated-firmware,gpu=gaps");
+  for (const route of [marked, weakestRoute("mixed", "Test", [direct, marked])]) {
+    assert.equal(assessRoute(unchecked, route).accepted, false);
+    assert.equal(assessRoute(remote, route).accepted, false);
+    assert.equal(assessRoute(checked, { ...route, gpu: 2 }).accepted, true);
+    assert.equal(assessRoute(unchecked, { ...route, gpu: 3 }).accepted, false);
+    assert.equal(assessRoute(parsePolicy(), route).accepted, true);
+  }
+  assert.equal(assessRoute(unchecked, { ...direct, gpu: 3 }).accepted, true);
+  assert.equal(assessRoute(remote, direct).accepted, true);
+});
+
 const router: RouteSecurity = { route: "tinfoil-router", provider: "Tinfoil", cpuVerified: true, code: 3, host: 3, gpu: 3, egress: 3, observed: [] };
 const near: RouteSecurity = { ...router, route: "near-direct", provider: "NEAR", host: 1 };
 const gateway: RouteSecurity = { ...near, route: "near-gateway", host: 2 };

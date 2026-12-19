@@ -1,8 +1,12 @@
 # Live ratings JSON
 
-From a clean [checkout](../../CONTRIBUTING.md) on Node 24:
+From a clean [checkout](../../CONTRIBUTING.md), use Node 24 for ordinary checks. **To include [qualified Tinfoil v3 gateways](../providers/tinfoil.md#public-workers), use exactly Node 26.15.0 on Linux x64 with locked Pi 1.0.4.** Put that Node and its npm first on `PATH` for installation, build and sampling. Keep runtime security defaults. Standalone ratings check the installed peers and runtime, not a Pi CLI host. A v3 sample provides no usable transport and cannot authorize inference. Both stream methods require the checkout’s own Pi CLI, including for custom provider registrations. Other runtimes cannot start v3 worker appraisal. [Runtime limits](support-limits.md).
+
+Example including v3:
 
 ```sh
+ulimit -c 0
+node -e 'if (process.version !== "v26.15.0" || process.platform !== "linux" || process.arch !== "x64") process.exit(1)' || exit 1
 npm ci --ignore-scripts
 npm run ratings -- --out ratings.json
 ```
@@ -33,7 +37,7 @@ The top-level object has integer `schemaVersion`, pi-tee Git SHA `commit`, UTC `
 | `tier1` | Boolean. The admitted sample also meets the shipped `public-builds,egress=metadata` default, **including build and review**. Use this field, not the provider name, the policy used to collect evidence or a reconstruction from four levels. |
 | `levels` | Object with integer `A`, `H`, `G`, `X`, `I` (1–3, [meanings](../security-model.md)), or `null` without authenticated route evidence. An authenticated policy rejection can retain levels; never count a rejected row as admitted. |
 | `policy` | [Policy string](policy.md) for the final sample or preflight. |
-| `mostPermissivePolicy`, `tightestPolicy` | Weakest admitting policy (currently `trust-provider-and-host`) and the tight thresholds for the observed sample. Both are strings or both `null` on failure. These are policy evaluations, not additional live runs. |
+| `mostPermissivePolicy`, `tightestPolicy` | Weakest admitting sampling mode and tightest derived admitting thresholds for the observed sample. Both must pass route potential and actual security. The weakest is `trust-provider-and-host` if allowed, otherwise the checked `trust-provider-and-host,host=outdated-firmware,gpu=gaps`. Both are strings or both `null` on failure. These are policy evaluations, not additional live runs. |
 | `checkedAt`, `evidenceAt` | UTC ISO 8601 timestamps. Row completion, and client evidence check time (admission timestamp when supplied, otherwise appraisal completion). The latter is `null` without levels. |
 | `error` | `null` on approval; otherwise the structured failure below. |
 | `attempts` | Ordered failed attempts, each `{policy, error}`, including earlier failures if a separate fresh sample later qualified. |
@@ -44,6 +48,6 @@ An error contains the pi-tee route or preflight `code`, inner pi-tee `cause` cod
 
 [Discovery and appraisal](../../packages/core/src/provider.ts) use each adapter's real catalog parser, preflight and session opener. The [report](../../scripts/ratings.ts) samples routes independently, even a fallback normally skipped when its preferred route qualifies. Potential levels only filter eligibility. Rows are not route-selection decisions.
 
-For GPU-capable routes the first sample permits H2/G2 so the local GPU checks actually run. A separate permissive sample can admit G3 after rejection, not by reinterpreting the failed evidence. No such retry is made for missing credentials, unavailable models or transports, cancellation or upstream failures. G3-only routes start with the permissive policy. [Admission](../../packages/core/src/security.ts) evaluates the same observed evidence against the default. I is report-only. This is a point-in-time sample, not a fleet survey or authorization to reuse a session.
+For GPU-capable routes the first sample permits H2/G2 so the local GPU checks actually run. The returned security must pass the mode actually used. A route requiring local GPU appraisal cannot pass the unchecked mode; for v3 the adapter also enforces current hosts and verified GPUs on each pick, so a checked sample can meet Tier 1. On other routes a separate permissive sample can admit G3 after rejection, not by reinterpreting the failed evidence. No such retry is made for missing credentials, unavailable models or transports, cancellation or upstream failures. G3-only routes start with the permissive policy. [Admission](../../packages/core/src/security.ts) evaluates the same observed evidence against the default. I is report-only. This is a point-in-time sample, not a fleet survey or authorization to reuse a session.
 
 One route is sampled at a time, with a ten-minute outer deadline per attempt and the adapters' own shorter limits. The CLI spaces Chutes evidence requests by at least 2.05 seconds, observes AMD KDS and Chutes retry delays, and caps anonymous GitHub API calls at 60 per run or the smaller reported remaining budget. If AMD KDS or the Chutes API returns HTTP 429 without a valid `Retry-After`, the CLI stops calling that host for the rest of the run, including queued requests. The original failure retains HTTP 429; locally blocked calls report `rate-limited` without an HTTP status. Do not run competing scans on the same account or IP. A budget exhausted mid-run can leave later rows unavailable.

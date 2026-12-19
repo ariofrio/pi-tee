@@ -90,7 +90,10 @@ test("both v3 helper modes enforce the strict WASI input boundary", async () => 
   }
 });
 
-test("gated native dispatch skips workers; independent ratings still reject malformed evidence without credentials", async () => {
+for (const model of ["gpt-oss-120b", "inkling-2-small"]) test(`v3 dispatch and ratings reject malformed evidence or stop before discovery: ${model}`, async () => {
+  const qualified = model === "inkling-2-small" && process.version === "v26.15.0" &&
+    process.platform === "linux" && process.arch === "x64" && !process.versions.bun;
+  const expected = qualified ? ["/catalog", "/replica-attestation"] : [];
   const original = globalThis.fetch;
   const calls: string[] = [];
   globalThis.fetch = async (input, init) => {
@@ -118,10 +121,10 @@ test("gated native dispatch skips workers; independent ratings still reject malf
     assert.deepEqual(calls, []);
     assert.match(integration.getReport().routeDecisions![0]!.reason, /TEE_V3_QUALIFICATION_PENDING/);
     const ratings = await integration.discoverRatings("synthetic-key", AbortSignal.timeout(5000));
-    await assert.rejects(ratings.routes[0]!.appraise(model, "public-builds,egress=metadata", AbortSignal.timeout(5000)), /TEE_ENVELOPE_REJECTED/);
-    // The helper can also report an internal failure as a bad envelope.
-    // A safe label alone does not establish a worker-local rejection.
-    assert.deepEqual(calls, ["/catalog", "/replica-attestation"]);
+    await assert.rejects(ratings.routes[0]!.appraise(model, "public-builds,egress=metadata", AbortSignal.timeout(30000)),
+      qualified ? /TEE_ENVELOPE_REJECTED/ : /TEE_V3_QUALIFICATION_PENDING/);
+    // Bad envelopes can mask internal helper failures. No second pick.
+    assert.deepEqual(calls, expected);
     assert.equal(integration.getReport().publicBuildVerification, "not-established");
   } finally { globalThis.fetch = original; }
 });
@@ -164,14 +167,14 @@ test("a v3 project cannot silently change to a legacy release path", async () =>
   assert.equal(classic, 0);
 });
 
-test("malformed v3 envelope cannot start artifact delivery or release endpoint keys", async () => {
+test("a classic host cannot switch to a v3 envelope and release endpoint keys", async () => {
   let requests = 0;
-  await assert.rejects(appraiseWorker({ model: "gpt-oss-120b", host, signal: AbortSignal.timeout(30000),
+  await assert.rejects(appraiseWorker({ model: "glm-5-3", host, signal: AbortSignal.timeout(30000),
     evidenceFetch: async (input, init) => {
       assert.equal(++requests, 1);
       assert.equal(new Headers(init?.headers).get("authorization"), null);
       assert.equal(new URL(String(input)).hostname, host);
       return Response.json({ collateral_format: "https://tinfoil.sh/predicate/attestation-collaterals/v3" });
-    } }), /TEE_ENVELOPE_REJECTED/);
+    } }), /TEE_V3_QUALIFICATION_PENDING/);
   assert.equal(requests, 1);
 });

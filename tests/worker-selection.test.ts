@@ -130,6 +130,10 @@ test("pinned worker qualification rejects mismatched fresh or reused verified ge
       { ...deps, requiredGeneration }, policy, scope);
     const mismatch = generation === "v3" ? "classic" : "v3";
     await assert.rejects(select(mismatch), /TEE_ENVELOPE_REJECTED/);
+    if (generation === "v3") {
+      await assert.rejects(select(generation), /TEE_ENVELOPE_REJECTED/);
+      continue;
+    }
     (await select(generation)).settle(true);
     await assert.rejects(select(mismatch), /TEE_ENVELOPE_REJECTED/);
     const reused = await select(generation);
