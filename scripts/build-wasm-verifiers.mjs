@@ -106,7 +106,16 @@ export const ${name} = Object.freeze(${JSON.stringify(entries, null, 2)});
 `;
   await writeFile(resolve("packages/core/src/nvidia-artifacts.ts"), generated("NVIDIA_ARTIFACTS", { "nvattest.wasm": digests["nvattest.wasm"], "nvattest.mjs": digests["nvattest.mjs"] }));
   await writeFile(resolve("packages/core/src/snp-artifacts.ts"), generated("SNP_ARTIFACTS", { "snp-report-verifier.wasm": digests["snp-report-verifier.wasm"] }));
-  await writeFile(resolve("packages/tinfoil/src/wasm-artifacts.ts"), generated("WASM_ARTIFACTS", { "tinfoil-public-build.wasm": digests["tinfoil-public-build.wasm"], "tinfoil-v3.wasm": digests["tinfoil-v3.wasm"] }));
+  // Catalog projection only. The verifier embedded the same profiles and
+  // independently resolves the measured file, model, primary and draft packs.
+  const profiles = JSON.parse(await readFile(resolve("tools/tinfoil-v3/profiles.json"), "utf8"));
+  const models = [...new Set(profiles.flatMap(profile => profile.Models))];
+  assert.ok(models.length && models.every(id => typeof id === "string" && /^[a-z0-9][a-z0-9-]{0,99}$/.test(id)));
+  await writeFile(resolve("packages/tinfoil/src/wasm-artifacts.ts"),
+    generated("WASM_ARTIFACTS", { "tinfoil-public-build.wasm": digests["tinfoil-public-build.wasm"], "tinfoil-v3.wasm": digests["tinfoil-v3.wasm"] }) +
+    `// Catalog hints generated from tools/tinfoil-v3/profiles.json, not a release authority.
+export const V3_PROFILE_MODELS: readonly string[] = Object.freeze(${JSON.stringify(models, null, 2)});
+`);
   await writeFile(resolve("packages/privatemode/src/release-artifacts.ts"), generated("RELEASE_ARTIFACTS", { "github-release-verifier.wasm": digests["github-release-verifier.wasm"] }));
   console.log(JSON.stringify(digests, null, 2));
 }

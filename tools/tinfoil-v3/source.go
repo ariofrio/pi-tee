@@ -105,6 +105,17 @@ type treeItem struct {
 }
 
 func matchTree(raw []byte, id string, required map[string]expectedEntry) error {
+	return authenticateTree(raw, id, func(entries map[string]expectedEntry) bool {
+		for path, want := range required {
+			if entries[path] != want {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func authenticateTree(raw []byte, id string, accept func(map[string]expectedEntry) bool) error {
 	var t struct {
 		SHA       string     `json:"sha"`
 		Truncated *bool      `json:"truncated"`
@@ -154,10 +165,8 @@ func matchTree(raw []byte, id string, required map[string]expectedEntry) error {
 			return badSource
 		}
 	}
-	for path, want := range required {
-		if entries[path] != want {
-			return badSource
-		}
+	if !accept(entries) {
+		return badSource
 	}
 	return nil
 }
@@ -175,39 +184,100 @@ func (s sourceProof) config(commit, model, variant string, blob, measured []byte
 	})
 }
 
-// Source review is about behavior, not a deployment digest allowlist.
-// Match the relevant files/subtrees through each independently authenticated
-// build's commit. A config witness does not establish either code review.
-func (s sourceProof) engine(commit string) error {
-	inputs := map[string]expectedEntry{
-		".github/workflows/containers.yml": {"100644", "35204179630bdc9aedc8356e3c7c2c8a8cc54774"},
-		"docker-bake.hcl":                  {"100644", "de242ac39b89f7b4c90049fd9090deecf3a6d212"},
-		"sidecar":                          {"040000", "f4045fdd587bf9639d3b0568b358b9933efb11cf"},
-		"vllm/Dockerfile":                  {"100644", "d62650ff6439a73759953ccb1afffd24e43ca487"},
-		"vllm/launch.py":                   {"100644", "257f5570caf946f893bd8c67456309941e70ba90"},
-		"vllm/single_use":                  {"040000", "ce4998c569a7444296c0b3cd330ac411e69b5349"},
-		"vllm/apply-patches.sh":            {"100755", "a8b7e3b147f4f93c86ac2a1b8c55b5c6bca1c959"},
-		"vllm/patches":                     {"040000", "21fa3f7d8b954caffbde41ff6e37873e3cd804fc"},
-		"vllm/requirements-audio.txt":      {"100644", "948624b93c6fc48e525763086bc3cc2c34638716"},
-	}
-	root := commitTree(s.Commit, commit)
-	for _, models := range []string{"a03a2d2ff57db9dcb375db7424901be2eb2a1357", "aead263fe8af5545778537c3f7966424f15f7cb2"} {
-		inputs["vllm/models"] = expectedEntry{"040000", models}
-		if matchTree(s.Tree, root, inputs) == nil {
-			return nil
+// Require a closed checkout, not just selected positive paths. For example,
+// buildx discovers extra Bake files implicitly. Reviewed subtree IDs cover
+// every nested name, executable bit, symlink target and file body. Neither
+// release commits nor deployment/measurement digests are pinned here.
+type checkout map[string]expectedEntry
+
+func (want checkout) accepts(entries map[string]expectedEntry, dataDir, extension string) bool {
+	opened := false
+	for path, expected := range want {
+		if entries[path] != expected {
+			return false
 		}
 	}
-	return badSource
+	for path, entry := range entries {
+		if path == "" {
+			continue
+		}
+		name, suffix, nested := strings.Cut(path, "/")
+		if _, reviewed := want[name]; reviewed {
+			continue
+		}
+		// These are outside the build contexts. Never let them introduce
+		// checkout controls, symlinks, executable files or nested trees.
+		if path == "README.md" && entry.mode == "100644" {
+			continue
+		}
+		if name != dataDir {
+			return false
+		}
+		if !nested {
+			if entry.mode != "040000" {
+				return false
+			}
+			continue
+		}
+		if entry.mode != "100644" || strings.Contains(suffix, "/") || !strings.HasSuffix(suffix, extension) {
+			return false
+		}
+		opened = true
+	}
+	// The API cannot omit the subtree and hide a non-data entry.
+	_, present := entries[dataDir]
+	return !present || opened
+}
+
+var guestInputs = checkout{
+	".gitattributes":    {"100644", "fe19a011a0c06c1617392ffdc25cf39eb718c754"},
+	".github":           {"040000", "4925cd3f031cd518a9fcece3e4e9ae987334e0c2"},
+	".gitignore":        {"100644", "5fdfdac955ddfa91be15195460b135602904c11a"},
+	"AGENTS.md":         {"100644", "15b6e6eaf93cc2efcad1a8eac1a38fe6c56cabd4"},
+	"Cargo.lock":        {"100644", "f2af132b23a8928b281ae7845679f17cbde82d73"},
+	"Cargo.toml":        {"100644", "f6e3792f61aaea885fd6ce3d60a6ba582a7ac04c"},
+	"LICENSE":           {"100644", "0ad25db4bd1d86c452db3f9602ccdbe172438f52"},
+	"compiler":          {"040000", "fb09a2878fa650f6d21c3f7d6fe71d01d82ee1cb"},
+	"default.nix":       {"100644", "6b3668fc98d0e76488896cb93f7a07962c2e239e"},
+	"deny.toml":         {"100644", "8872fbc48d18411ad01b04c61e6b63e01c2fe889"},
+	"firmware":          {"040000", "dc81abfa9e893d34cb4353170a12f733b6523c96"},
+	"image":             {"040000", "7fc82ff5b90bbe40dc0a7dbc824d2a6b4272599e"},
+	"kernel":            {"040000", "260020246fda43405a4a9240f7ebf8759d6dc09f"},
+	"nix":               {"040000", "e82566bae31c6164d579cedeb0cc574529b7b746"},
+	"nixpkgs.lock.json": {"100644", "76ac3c8005816e3d2130ed0ef7471d7a8b1ca546"},
+	"platform":          {"040000", "3be2d437ea7712a4f3e5dd1f61d9678f20336f4a"},
+	"repart.d":          {"040000", "5e592db62f3b64670b53e0ca180e7accdece7e38"},
+	"tinfoil":           {"040000", "da3fc6766c7c6ff69d4128aa3e505011ec0c6940"},
+}
+
+// Keep the two reviewed context sets coherent, including the workflow
+// scripts and pre-push test contexts. A config witness is not an engine.
+func engineInputs(github, tests, vllm string) checkout {
+	return checkout{
+		".github":         {"040000", github},
+		".gitignore":      {"100644", "c18dd8d83ceed1806b50b0aaa46beb7e335fff13"},
+		"LICENSE":         {"100644", "0ad25db4bd1d86c452db3f9602ccdbe172438f52"},
+		"audio":           {"040000", "785db60010bb06361d7cddc673888dd1355c81db"},
+		"docker-bake.hcl": {"100644", "de242ac39b89f7b4c90049fd9090deecf3a6d212"},
+		"sidecar":         {"040000", "f4045fdd587bf9639d3b0568b358b9933efb11cf"},
+		"tests":           {"040000", tests},
+		"vllm":            {"040000", vllm},
+	}
+}
+
+var engines = []checkout{
+	engineInputs("ac365175467dafde80f694f124ee8ee2d0f5ce71", "fea4fc5a544b4df554ebf0b934837c2a3e9df52a", "5e71294f4f478d06f9c6055d12041efa2cb55b7b"),
+	engineInputs("257042e80488dc1eb14675ef47eab068ae4f8a62", "3c21c7811d08a922b288505cbe858498892458dd", "dcdee00a845890c93134acb6962d84a2b8cdcc1a"),
+}
+
+func (s sourceProof) engine(commit string) error {
+	return authenticateTree(s.Tree, commitTree(s.Commit, commit), func(entries map[string]expectedEntry) bool {
+		return slices.ContainsFunc(engines, func(inputs checkout) bool { return inputs.accepts(entries, "model-configs", ".json") })
+	})
 }
 
 func (s sourceProof) guest(commit string) error {
-	return s.check(commit, map[string]expectedEntry{
-		".github/workflows/release.yml": {"100644", "80cec63e28008dd677f1b1640464450578fd40c1"},
-		"compiler":                      {"040000", "fb09a2878fa650f6d21c3f7d6fe71d01d82ee1cb"},
-		"image":                         {"040000", "7fc82ff5b90bbe40dc0a7dbc824d2a6b4272599e"},
-		"tinfoil/cmd":                   {"040000", "f5983fb2a99ec1f25c6e91bcfcba6303145532a8"},
-		"tinfoil/internal":              {"040000", "2c8aee26eb0d8bfb968a59624a98d08417110e49"},
-		"tinfoil/go.mod":                {"100644", "734c1f9f6b9b78969197279d288af7389f7877b2"},
-		"tinfoil/go.sum":                {"100644", "f1b4428c5ff841840924c3e928c0a7e53d369fcb"},
+	return authenticateTree(s.Tree, commitTree(s.Commit, commit), func(entries map[string]expectedEntry) bool {
+		return guestInputs.accepts(entries, "docs", ".md")
 	})
 }
