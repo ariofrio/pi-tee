@@ -1,7 +1,7 @@
 import { randomInt } from "node:crypto";
 import { connect as netConnect } from "node:net";
 import { assessRoute, compareRoutes, parsePolicy, withAbort, RouteRejection, TeeError, type SecurityPolicy, type PublicBuildProfile, type PublicRouteCandidate, type SdkTransport } from "pi-tee-core";
-import type { Replica, replicaPicker } from "./replica.js";
+import { REPLICA_PICK_MS, ReplicaCpuRejection, type Replica, type replicaPicker } from "./replica.js";
 import { openEncryptedWorkerTransport } from "./direct.js";
 import { PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, PUBLIC_BUILD_PROFILE_ID } from "./public-policy.js";
 import { appraiseWorker } from "./worker-appraisal.js";
@@ -30,7 +30,7 @@ type WorkerKeys = Awaited<ReturnType<typeof appraiseWorker>>;
 export type WorkerSelection = {
   dispatch: boolean;
   requiredGeneration?: "classic" | "v3";
-  budget?: { signal: AbortSignal; deadline: number };
+  budget?: { signal: AbortSignal; deadline: number; callerDeadline?: number };
 };
 
 type SelectionDeps = WorkerSelection & {
@@ -95,15 +95,23 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
       throw new TeeError("TEE_ENVELOPE_REJECTED");
   };
   const signal = budget ? AbortSignal.any([parent, budget.signal]) : parent;
+  const callerExpired = () => budget?.callerDeadline !== undefined && performance.now() >= budget.callerDeadline;
+  const checkCaller = () => {
+    parent.throwIfAborted();
+    if (callerExpired()) throw new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
+  };
   const outOfTime = () => budget && (budget.signal.aborted || performance.now() >= budget.deadline);
-  parent.throwIfAborted();
-  if (outOfTime()) throw new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
+  const checkSelection = () => {
+    checkCaller();
+    if (outOfTime()) throw new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
+  };
+  checkSelection();
   const reuseKey = scope !== undefined && policy.appraisal === "reuse" ? JSON.stringify([scope, model, { ...policy, warnings: undefined }]) : undefined;
   // Looking at a cached worker must not consume it. Claim atomically only
   // after the final comparison; never reuse a lease from a later generation.
   const offer = (entry: Worker, keys = entry.keys, cached = false) => {
     let claimed = false;
-    const available = () => !claimed && !parent.aborted && Date.now() < keys.publicBuild.expiresAt - (cached ? REUSE_MARGIN_MS : 0)
+    const available = () => !claimed && !parent.aborted && !callerExpired() && Date.now() < keys.publicBuild.expiresAt - (cached ? REUSE_MARGIN_MS : 0)
       && (!cached || reusable.get(reuseKey!) === entry);
     return { ...entry, keys, available, claim() {
       parent.throwIfAborted();
@@ -122,7 +130,7 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
   for (const [key, entry] of reusable) if (Date.now() >= entry.keys.publicBuild.expiresAt - REUSE_MARGIN_MS) reusable.delete(key);
   const stored = reuseKey === undefined ? undefined : reusable.get(reuseKey);
   if (stored) {
-    signal.throwIfAborted();
+    checkSelection();
     checkGeneration(stored);
     const checkedAt = new Date(stored.keys.publicBuild.checkedAt).toISOString();
     const keys = { ...stored.keys, security: { ...stored.keys.security, observed: [...stored.keys.security.observed,
@@ -139,11 +147,13 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
   });
   const reachable = deps.reachable ?? reachableHosts;
   const appraise = deps.appraise ?? ((model: string, host: string, signal: AbortSignal) => appraiseWorker({ model, host, claimedTag, expectedV3, signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]), policy }));
+  checkSelection();
   const source = await discover(model, signal);
+  checkSelection();
   // A gateway picker must never enter the DNS probing or host ordering path.
   if (typeof source === "function" && scope !== "tinfoil-gateway") throw new TeeError("TEE_ENVELOPE_REJECTED");
   const candidates = typeof source === "function" ? [] : await reachable(source, signal);
-  signal.throwIfAborted();
+  checkSelection();
   for (let index = candidates.length - 1; index > 0; index--) {
     const other = randomInt(index + 1);
     [candidates[index], candidates[other]] = [candidates[other]!, candidates[index]!];
@@ -154,46 +164,63 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
   // reachability never authorize one, and a failure relaxes nothing for the next.
   let rejection: TeeError | undefined;
   let unavailable: TeeError | undefined;
+  let terminal: TeeError | undefined;
   // At most eight. Keep runners-up: a stronger worker can expire while
   // another is being appraised, even when both qualified at the time.
   const qualified: Worker[] = [];
   let bestRejected: WorkerKeys["security"] | undefined;
   for (let i = 0; i < MAX_WORKER_ATTEMPTS; i++) {
     const host = candidates[i];
-    parent.throwIfAborted();
+    checkCaller();
     if (outOfTime()) break;
+    // Include the async handoff back to this loop in the pick's cap.
+    const cutoff = typeof source === "function"
+      ? Math.min(performance.now() + REPLICA_PICK_MS, budget?.deadline ?? Infinity, budget?.callerDeadline ?? Infinity)
+      : Infinity;
     try {
       const worker: Worker | undefined = typeof source === "function"
-        ? await withAbort(source(signal), signal)
+        ? await withAbort(source(signal, cutoff), signal)
         : host ? { host, keys: await withAbort(appraise(model, host, signal), signal) } : undefined;
-      parent.throwIfAborted();
-      if (!worker || outOfTime()) break;
+      checkCaller();
+      if (!worker || outOfTime() || performance.now() >= cutoff) break;
       checkGeneration(worker);
       const { keys } = worker;
       if (!assessRoute(policy, keys.security).accepted) {
         if (!bestRejected || compareRoutes(keys.security, bestRejected) < 0) bestRejected = keys.security;
-        throw new RouteRejection(keys.security);
+        if (!worker.replica) throw new RouteRejection(keys.security);
+        // Only seek a stronger replica for authenticated H2/G2 shortfalls.
+        // G3 can mask verifier or collateral failures.
+        const { host, gpu } = keys.security;
+        if ((host !== 1 && host !== 2) || (gpu !== 1 && gpu !== 2) ||
+            !assessRoute(policy, { ...keys.security, host: 1, gpu: 1 }).accepted) break;
+        continue;
       }
       if (!Number.isSafeInteger(keys.publicBuild.expiresAt) || keys.publicBuild.expiresAt <= Date.now()) {
         throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
       }
+      if (outOfTime() || performance.now() >= cutoff) break;
       qualified.push(worker);
       // G3 is the best possible reported GPU level when appraisal is unchecked.
       if (keys.security.host === 1 && (keys.security.gpu === 1 || policy.gpu === "unchecked")) break;
     } catch (error) {
-      parent.throwIfAborted();
-      if (outOfTime()) break;
+      checkCaller();
+      if (outOfTime() || performance.now() >= cutoff) break;
+      if (typeof source === "function" && !(error instanceof ReplicaCpuRejection)) {
+        terminal = error instanceof TeeError ? error : new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
+        break;
+      }
       if (host && lastHealthy.get(model) === host) lastHealthy.delete(model);
       // Report a verification failure in preference to unreachable workers.
       if (error instanceof TeeError && error.code !== "TEE_ATTESTATION_REJECTED" && error.code !== "TEE_PUBLIC_ARTIFACT_UNAVAILABLE") rejection ??= error;
       else if (error instanceof TeeError && error.code === "TEE_PUBLIC_ARTIFACT_UNAVAILABLE") unavailable = error;
     }
   }
-  parent.throwIfAborted();
+  checkCaller();
   const now = Date.now();
   const valid = qualified.filter(candidate => candidate.keys.publicBuild.expiresAt > now)
     .sort((a, b) => compareRoutes(a.keys.security, b.keys.security));
   if (valid.length) return valid.map(entry => offer(entry));
+  if (terminal) throw terminal;
   if (qualified.length) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
   throw (bestRejected && new RouteRejection(bestRejected)) ?? rejection ?? unavailable ?? new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
 }

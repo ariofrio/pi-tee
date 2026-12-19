@@ -8,6 +8,8 @@ import { createTeeProvider, parsePolicy, TeeError } from "pi-tee-core";
 import { replicaPicker } from "../packages/tinfoil/src/replica.js";
 import { collectPublicWorkers, deferWorker, type WorkerSelection } from "../packages/tinfoil/src/public-session.js";
 import { openEncryptedGatewayTransport, openEncryptedWorkerTransport } from "../packages/tinfoil/src/direct.js";
+import { createTinfoilProvider } from "../packages/tinfoil/src/index.js";
+import { verifyV3Artifacts } from "../packages/tinfoil/src/v3-artifacts.js";
 import { appraiseWorker } from "../packages/tinfoil/src/worker-appraisal.js";
 
 const suite = () => new CipherSuite(KEM_DHKEM_X25519_HKDF_SHA256, KDF_HKDF_SHA256, AEAD_AES_256_GCM);
@@ -89,7 +91,7 @@ test("bad seal, project, generation, duplicate, challenge or response stops sele
   }
   let count = 0;
   await assert.rejects(collect(replicaPicker(model, async () => { count++; throw new TeeError("TEE_CPU_POLICY_REJECTED"); },
-    async input => Response.json(envelope(new URL(String(input)).searchParams.get("nonce")!), { headers: headers("repeat") }))), /TEE_CPU_POLICY_REJECTED/);
+    async input => Response.json(envelope(new URL(String(input)).searchParams.get("nonce")!), { headers: headers("repeat") }))), /TEE_WORKER_DISCOVERY_UNAVAILABLE/);
   assert.equal(count, 1);
 });
 
@@ -99,6 +101,192 @@ function sequence(verify: (i: number) => ReturnType<typeof keys> | Promise<Retur
   return replicaPicker(model, async () => verify(n), async input =>
     Response.json(envelope(new URL(String(input)).searchParams.get("nonce")!), { headers: headers("private-" + ++n) }));
 }
+
+test("systemic, ambiguous or unavailable verification stops before another anonymous GET or sealed send", async () => {
+  const identity = await Identity.generate();
+  const hpke = await identity.getPublicKeyHex();
+  const failures = [
+    ...["TEE_VERIFIER_PROCESS_REJECTED", "TEE_VERIFIER_ARTIFACT_REJECTED", "TEE_BODY_TOO_LARGE",
+      "TEE_PUBLIC_BUILD_REJECTED", "TEE_ENVELOPE_REJECTED", "TEE_GPU_POLICY_REJECTED",
+      "TEE_PUBLIC_ARTIFACT_UNAVAILABLE", "TEE_V3_QUALIFICATION_PENDING"].map(code => new TeeError(code)),
+    new TypeError("unexpected"), new DOMException("timeout", "TimeoutError"), new Error("TEE_CPU_POLICY_REJECTED"),
+    new TeeError("TEE_CPU_POLICY_REJECTED", undefined, { status: 429, class: "rate-limited" }),
+  ];
+  for (const failure of [...failures, new TeeError("TEE_CPU_POLICY_REJECTED")]) {
+    let requests = 0, posts = 0;
+    const picker = replicaPicker(model, async () => {
+      if (requests === 1) throw failure;
+      return keys(1, hpke);
+    }, async input => Response.json(envelope(new URL(String(input)).searchParams.get("nonce")!),
+      { headers: headers("mock-" + ++requests) }));
+    const signal = AbortSignal.timeout(5000);
+    const run = async () => {
+      const [worker] = await collect(picker, { dispatch: true }, signal);
+      const transport = await openEncryptedGatewayTransport(signal, worker!.replica!, worker!.keys, model,
+        worker!.keys.publicBuild.expiresAt, async () => { posts++; return new Response(null, { status: 412 }); });
+      await transport.fetch(transport.baseUrl + "/chat/completions", { method: "POST", body: JSON.stringify({ model, messages: [] }) });
+    };
+    await assert.rejects(run());
+    assert.deepEqual([requests, posts], failures.includes(failure) ? [1, 0] : [2, 1], failure.message);
+  }
+});
+
+test("only a normal helper rejection may identify a worker-local CPU failure", async () => {
+  for (const exit of [1, 2]) {
+    let picks = 0;
+    const source = replicaPicker(model, async evidence => {
+      if (++picks === 1) await verifyV3Artifacts({ ...evidence, allowOutdated: false,
+        evidenceFetch: async () => assert.fail("no delivery") }, async () => ({ code: exit, stdout: "TEE_CPU_POLICY_REJECTED" }));
+      return keys();
+    }, async input => Response.json(envelope(new URL(String(input)).searchParams.get("nonce")!), { headers: headers("mock-" + picks) }));
+    if (exit === 1) assert.equal((await collect(source)).length, 1);
+    else await assert.rejects(collect(source), /TEE_VERIFIER_PROCESS_REJECTED/);
+    assert.equal(picks, exit === 1 ? 2 : 1);
+  }
+});
+
+test("a fatal second failure is not attributed to an earlier worker rejection", async () => {
+  let attempts = 0;
+  await assert.rejects(collect(sequence(i => {
+    attempts = i;
+    throw new TeeError(i === 1 ? "TEE_CPU_POLICY_REJECTED" : "TEE_VERIFIER_PROCESS_REJECTED");
+  })), /TEE_VERIFIER_PROCESS_REJECTED/);
+  assert.equal(attempts, 2);
+});
+
+test("malformed worker ratings never prompt a search for a stronger replica", async () => {
+  let attempts = 0;
+  await assert.rejects(collect(sequence(i => {
+    attempts = i;
+    const entry = keys();
+    if (i === 1) Object.assign(entry.security, { gpu: undefined });
+    return entry;
+  })));
+  assert.equal(attempts, 1);
+});
+
+test("indeterminate GPU evidence stops selection, but authenticated lower levels may yield to stronger ones", async () => {
+  for (const gpu of [2, 3] as const) {
+    let picks = 0;
+    const picker = sequence(i => {
+      picks = i;
+      const entry = keys();
+      if (i === 1) Object.assign(entry.security, { gpu });
+      return entry;
+    });
+    if (gpu === 2) assert.equal((await collect(picker))[0]?.keys.security.gpu, 1);
+    else await assert.rejects(collect(picker), /TEE_POLICY_ROUTE_REJECTED/);
+    assert.equal(picks, gpu === 2 ? 2 : 1);
+  }
+});
+
+async function withClock(run: (advance: (ms: number) => void) => Promise<void>) {
+  const original = Object.getOwnPropertyDescriptor(performance, "now");
+  let now = performance.now();
+  Object.defineProperty(performance, "now", { configurable: true, value: () => now });
+  try { await run(ms => { now += ms; }); }
+  finally {
+    if (original) Object.defineProperty(performance, "now", original);
+    else Reflect.deleteProperty(performance, "now");
+  }
+}
+
+test("elapsed replica and route budgets gate fetch, body, verification and subsequent picks even before timers fire", async () => {
+  for (const stage of ["fetch", "body", "success", "rejection"]) for (const limit of [120000, 5000]) {
+    await withClock(async advance => {
+      let gets = 0, verified = 0;
+      const signal = AbortSignal.timeout(300000);
+      const budget = { signal, deadline: performance.now() + (limit === 5000 ? limit : 250000) };
+      const source = replicaPicker(model, async () => {
+        verified++;
+        if (stage === "success" || stage === "rejection") advance(limit);
+        if (stage === "rejection") throw new TeeError("TEE_CPU_POLICY_REJECTED");
+        return keys();
+      }, async input => {
+        const doc = JSON.stringify(envelope(new URL(String(input)).searchParams.get("nonce")!));
+        if (stage === "fetch") advance(limit);
+        const body = new ReadableStream({ pull(controller) {
+          if (stage === "body") advance(limit);
+          controller.enqueue(new TextEncoder().encode(doc)); controller.close();
+        } });
+        return new Response(body, { headers: headers("mock-" + ++gets) });
+      });
+      await assert.rejects(collect(source, { dispatch: true, budget }, signal), /TEE_/);
+      assert.deepEqual([gets, verified, signal.aborted], [1, Number(stage === "success" || stage === "rejection"), false], stage);
+    });
+  }
+});
+
+test("a stalled artifact inspection cannot start delivery after the per-pick cutoff", async () => {
+  await withClock(async advance => {
+    let gets = 0, deliveries = 0;
+    const picker = replicaPicker(model, async evidence => {
+      await verifyV3Artifacts({ ...evidence, allowOutdated: false, evidenceFetch: async () => {
+        deliveries++;
+        throw Error("late delivery");
+      } }, async () => {
+        advance(120000);
+        return { code: 0, stdout: JSON.stringify({ platform: "tdx", variant: "", guestTag: "v1.2.3+gpu", imageDigest: digest,
+          configDigest: digest, kernelDigest: digest, igvmDigest: digest, engineCommit: "b".repeat(40), guestCommit: "c".repeat(40) }) };
+      });
+      return keys();
+    }, async input => Response.json(envelope(new URL(String(input)).searchParams.get("nonce")!), { headers: headers("mock-" + ++gets) }));
+    await assert.rejects(collect(picker));
+    assert.deepEqual([gets, deliveries], [1, 0]);
+  });
+});
+
+test("caller deadline invalidates earlier offers and leases, local expiry does not", async () => {
+  for (const caller of [true, false]) await withClock(async advance => {
+    const signal = AbortSignal.timeout(10000);
+    const budget = { signal, deadline: performance.now() + 1000, callerDeadline: performance.now() + 2000 };
+    const picker = sequence(i => {
+      if (i === 1) return keys(2);
+      advance(caller ? 2000 : 1000);
+      throw new TeeError("TEE_CPU_POLICY_REJECTED");
+    });
+    const result = collect(picker, { dispatch: true, budget }, signal, relaxed);
+    if (caller) await assert.rejects(result);
+    else {
+      const [worker] = await result;
+      assert.equal(worker!.available(), true);
+      advance(1000);
+      assert.equal(worker!.available(), false);
+      assert.throws(() => worker!.claim());
+    }
+  });
+});
+
+test("pinned selection takes the caller remainder while auto reserves later shares", async () => {
+  const original = globalThis.fetch;
+  const id = "glm-5-3";
+  try {
+    for (const route of ["gateway", "auto"] as const) for (const elapsed of [6000, 10000]) await withClock(async advance => {
+      let gets = 0, sends = 0, catalogs = 0;
+      globalThis.fetch = async input => {
+        const url = new URL(String(input));
+        if (url.pathname === "/.well-known/tinfoil-proxy") return new Response(null, { status: 404 });
+        if (url.pathname === "/catalog") {
+          catalogs++;
+          advance(elapsed);
+          return Response.json({ [id]: { repo: "tinfoilsh/confidential-glm5-3-nvfp4", hosts: ["fixture-inf1.tinfoil.containers.tinfoil.dev"] } });
+        }
+        if (url.pathname === "/.well-known/tinfoil-attestation") gets++;
+        else sends++;
+        return new Response(null, { status: 503 });
+      };
+      const app = createTinfoilProvider({ route, policy: "public-builds,egress=metadata",
+        catalogFetch: async () => Response.json({ data: [{ id, type: "chat", tool_calling: true, endpoints: ["/v1/chat/completions"],
+          context_window: 8192, pricing: { inputTokenPricePer1M: 1, outputTokenPricePer1M: 2 } }] }) });
+      await app.initializeCatalog();
+      const result = await app.provider.streamSimple(app.provider.getModels()[0]!,
+        normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] }),
+        { apiKey: "synthetic", timeoutMs: 10000 }).result();
+      assert.deepEqual([catalogs, gets, sends], [1, Number(route === "gateway" && elapsed < 10000), 0], route);
+      if (elapsed === 10000) assert.equal(result.stopReason, "aborted");
+    });
+  } finally { globalThis.fetch = original; }
+});
 
 test("eight picks maximum; malformed or unavailable delivery never repeats, even after valid offers", async () => {
   let attempts = 0;
@@ -153,7 +341,7 @@ test("local budget retains only timely alternatives; parent cancellation and exp
       parent.abort();
       assert.throws(() => workers[0]!.claim());
     } else await assert.rejects(pending, outcome === "abort" ? /abort/i : /TEE_PUBLIC_SESSION_REJECTED/);
-    assert.equal(n, outcome === "expires" ? 8 : 2);
+    assert.equal(n, outcome === "expires" ? 1 : 2);
   }
 });
 

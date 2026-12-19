@@ -54,7 +54,7 @@ export function gatewayReplicas(model: string, policy: SecurityPolicy) {
 }
 
 async function appraiseEnvelope(options: WorkerOptions & {
-  raw: string; nonce: string; challengeAt: number; classic?: string;
+  raw: string; nonce: string; challengeAt: number; classic?: string; checkTime?: () => void;
 }): Promise<WorkerKeys> {
   const { raw, nonce, challengeAt, signal, classic } = options;
   const envelope = JSON.parse(raw);
@@ -67,7 +67,9 @@ async function appraiseEnvelope(options: WorkerOptions & {
   // verifiers as the largest admitted CVM has GPUs.
   const early = new AbortController();
   let pending: ReturnType<typeof runNvidiaVerifier> | undefined;
-  if (policy.gpu !== "unchecked" && policy.verifier === "local") {
+  // A replica CPU rejection can select another worker. Do not let it mask
+  // a concurrent verifier failure: start GPU work only after CPU acceptance.
+  if (options.host !== undefined && policy.gpu !== "unchecked" && policy.verifier === "local") {
     let items: any[] = [];
     try { items = JSON.parse(Buffer.from(envelope.device_evidence, "base64").toString("utf8")).items; } catch { /* Rejected after authentication. */ }
     if (Array.isArray(items) && items.length > 0 && items.length <= MAX_EARLY_GPUS && items.every(item => item?.evidence?.nonce === nonce)) {
@@ -81,10 +83,12 @@ async function appraiseEnvelope(options: WorkerOptions & {
     const repo = v3 ? (v3Model(options.model) && INFERENCE_REPO) : classic;
     requireCondition(repo, "TEE_ENVELOPE_REJECTED");
     if (v3 && policy.verifier === "nras") throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
-    const request = { raw, nonce, signal, repo, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current" };
+    const request = { raw, nonce, signal, repo, checkTime: options.checkTime, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current" };
     const build = v3 ? await verifyV3Artifacts({ ...request, model: options.model, claimedTag: options.claimedTag })
       : await (options.verifyArtifacts ?? verifyPublicBuildArtifacts)(request);
+    options.checkTime?.();
     requireCondition(build.repo === repo && (build.platform === "tdx" || build.platform === "sev-snp"), "TEE_PUBLIC_BUILD_REJECTED");
+    if (v3) requireCondition(typeof build.machinePolicy === "string" && (build.hostLevel === 1 || build.hostLevel === 2), "TEE_PUBLIC_BUILD_REJECTED");
     requireCondition(typeof build.machinePolicy === "string" && build.machinePolicy.endsWith("-prod"), "TEE_CPU_POLICY_REJECTED");
     requireCondition(build.hostLevel === 1 || (build.hostLevel === 2 && policy.host !== "current"), "TEE_CPU_POLICY_REJECTED");
     // Report-only and never awaited: criteria come from a guest source this
@@ -105,6 +109,7 @@ async function appraiseEnvelope(options: WorkerOptions & {
       items.forEach((item, index) => requireCondition(item.id === `gpu${index}` && item.kind === "gpu" && item.vendor === "nvidia" &&
         item.format === "https://tinfoil.sh/format/nvidia-gpu-evidence/v1" && item.evidence?.nonce === nonce, "TEE_GPU_POLICY_REJECTED"));
       const evidence = items.map(item => item.evidence);
+      options.checkTime?.();
       const checked = policy.verifier === "nras" ? await runNrasVerifier({ evidence, nonce, signal }) :
         await (pending ?? verifyGpus({ evidence, nonce, signal, collateralOrigin: options.nvidiaCollateralOrigin }));
       rating = rateGpuAppraisal(GPU_POLICIES, checked, evidence, nonce, count, { cpuFresh: true, completeCoverage: true, cpuHash: true });

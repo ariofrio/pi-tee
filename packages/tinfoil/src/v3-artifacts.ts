@@ -43,7 +43,7 @@ function requireValue(condition: unknown, code = rejected): asserts condition {
 
 export async function verifyV3Artifacts(options: {
   raw: string; model: string; nonce: string; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch;
-  allowOutdated: boolean; claimedTag?: string;
+  allowOutdated: boolean; claimedTag?: string; checkTime?: () => void;
   /** Isolated test delivery never uses the default cache. */
   persistentCacheDir?: string;
 }, helper = runWorkerV3Helper) {
@@ -55,7 +55,13 @@ export async function verifyV3Artifacts(options: {
   const { artifacts: cache, proofs } = scoped || { artifacts: new Map<string, Buffer>(), proofs: new Map<string, Buffer>() };
   if (!options.persistentCacheDir && !scoped) memory.set(fetch, { artifacts: cache, proofs });
   let store: ProofStore;
-  const rest: typeof fetch = (input, init) => store.github(fetch, input, init);
+  // A cooldown lookup can itself consume the remaining time. Check at the
+  // actual network boundary, without changing the cache identity.
+  const deliver: typeof fetch = (input, init) => {
+    options.checkTime?.();
+    return fetch(input, init);
+  };
+  const rest: typeof fetch = (input, init) => store.github(deliver, input, init);
   // Only the successful witness and its common inputs enter the shared
   // cache. A rejected release or late parallel response stays request-local.
   const common = new Map<string, Buffer>();
@@ -72,7 +78,7 @@ export async function verifyV3Artifacts(options: {
     const key = opts.hash;
     const cached = key && cache.get(key);
     if (cached) return cached;
-    const delivery = url.startsWith("https://api.github.com/") ? rest : fetch;
+    const delivery = url.startsWith("https://api.github.com/") ? rest : deliver;
     const response = await fetchUpstream(delivery, url, { signal, headers: opts.headers, redirect: opts.blob ? "follow" : "error" }, "evidence", failure);
     const bytes = Buffer.from(await readBoundedBody(response.body, opts.limit ?? 2 * 1024 * 1024, signal));
     if (opts.hash) requireValue(sha256(bytes) === opts.hash, "TEE_PUBLIC_BUILD_SIGNATURE_REJECTED");
@@ -110,7 +116,10 @@ export async function verifyV3Artifacts(options: {
     // raw was parsed as exactly one value, but must reach the strict
     // verifier unmodified (including any duplicate member spellings).
     const input = JSON.stringify({ model, nonce, allowOutdated, ...metadata });
+    options.checkTime?.();
     const result = await helper(`${input.slice(0, -1)},"envelope":${raw}}`, inspect, signal);
+    options.checkTime?.();
+    if (result.code !== 0 && result.code !== 1) throw new TeeError("TEE_VERIFIER_PROCESS_REJECTED");
     const code = result.stdout.trim();
     if (result.code !== 0) throw new TeeError(errors.has(code) ? code : rejected);
     return JSON.parse(result.stdout);
@@ -213,8 +222,8 @@ export async function verifyV3Artifacts(options: {
         }
       } catch (err) {
         signal.throwIfAborted();
-        if (err instanceof TeeError && (err instanceof RestBackoff || (!retryable.includes(err.code) && err.code !== failure) ||
-            err.upstream?.status === 403 || err.upstream?.status === 429)) throw err;
+        if (!(err instanceof TeeError) || err instanceof RestBackoff || (!retryable.includes(err.code) && err.code !== failure) ||
+            err.upstream?.status === 403 || err.upstream?.status === 429) throw err;
         last = err;
       }
     }

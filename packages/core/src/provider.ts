@@ -99,6 +99,8 @@ interface RouteRequest {
   model: TeeCatalogModel;
   policy: SecurityPolicy;
   remainingMs?: number;
+  /** Absolute performance.now() cutoff; do not restart the dispatch clock. */
+  callerDeadline?: number;
 }
 
 interface RouteSession {
@@ -387,7 +389,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
             }
             try {
               const request = { signal, model: structuredClone(canonical), policy: requestPolicy,
-                remainingMs: Math.max(0, deadline - performance.now()) };
+                callerDeadline: deadline, remainingMs: Math.max(0, deadline - performance.now()) };
               let offers: readonly Choice[];
               if (route.appraiseCandidates) {
                 const candidates = await route.appraiseCandidates(request);

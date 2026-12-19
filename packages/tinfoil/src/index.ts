@@ -39,17 +39,21 @@ export function createTinfoilProvider(options: {
   const publicPotential = { route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1 as const, host: 1 as const, gpu: 1 as const, egress: 2 as const, build: 3 as const, review: 3 as const, observed: [] };
   // Only dispatch supplies remainingMs. Ratings must still measure gated
   // routes. Bound selection separately so it cannot abort an owned stream.
-  type WorkerRequest = { signal: AbortSignal; model: { id: string }; policy: SecurityPolicy; remainingMs?: number };
-  function selection({ model, policy, remainingMs }: WorkerRequest, direct: boolean): WorkerSelection {
+  type WorkerRequest = { signal: AbortSignal; model: { id: string }; policy: SecurityPolicy; remainingMs?: number; callerDeadline?: number };
+  function selection({ model, policy, remainingMs, callerDeadline }: WorkerRequest, direct: boolean): WorkerSelection {
     if (remainingMs === undefined) return { dispatch: false, requiredGeneration };
     if (!V3_DISPATCH_ENABLED && !classicRepo(model.id, !direct)) {
       throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     }
-    if (route !== "auto") return { dispatch: true, requiredGeneration };
-    // Reserve one share each for later eligible routes and the actual send.
-    const shares = 2 + Number(direct) + Number(assessRoute(policy, ROUTER_POTENTIAL).accepted);
-    const ms = Math.floor(remainingMs / shares);
-    return { dispatch: true, budget: { signal: AbortSignal.timeout(ms), deadline: performance.now() + ms } };
+    // A pin gets the full remainder. Auto reserves a share for each later
+    // eligible route and the send, without moving the caller's cutoff.
+    const now = performance.now();
+    const end = callerDeadline ?? now + remainingMs;
+    const shares = route === "auto" ? 2 + Number(direct) + Number(assessRoute(policy, ROUTER_POTENTIAL).accepted) : 1;
+    const ms = Math.max(0, (end - now) / shares);
+    return { dispatch: true, requiredGeneration, budget: {
+      signal: AbortSignal.timeout(Math.ceil(ms)), deadline: shares === 1 ? end : now + Math.floor(ms), callerDeadline: end,
+    } };
   }
   return createTeeProvider({
     id: "tinfoil", name: "Tinfoil", baseUrl: TINFOIL_BASE_URL, apiKeyEnv: "TINFOIL_API_KEY",

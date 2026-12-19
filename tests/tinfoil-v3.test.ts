@@ -119,9 +119,9 @@ test("gated native dispatch skips workers; independent ratings still reject malf
     assert.match(integration.getReport().routeDecisions![0]!.reason, /TEE_V3_QUALIFICATION_PENDING/);
     const ratings = await integration.discoverRatings("synthetic-key", AbortSignal.timeout(5000));
     await assert.rejects(ratings.routes[0]!.appraise(model, "public-builds,egress=metadata", AbortSignal.timeout(5000)), /TEE_ENVELOPE_REJECTED/);
-    // The first safe label fails full verification; the duplicate in the
-    // exclusion response ends selection. No host-targeted fallback.
-    assert.deepEqual(calls, ["/catalog", "/replica-attestation", "/replica-attestation"]);
+    // The helper can also report an internal failure as a bad envelope.
+    // A safe label alone does not establish a worker-local rejection.
+    assert.deepEqual(calls, ["/catalog", "/replica-attestation"]);
     assert.equal(integration.getReport().publicBuildVerification, "not-established");
   } finally { globalThis.fetch = original; }
 });

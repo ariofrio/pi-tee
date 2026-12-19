@@ -2,6 +2,8 @@
 
 Use the locked Node 24 workspace and Pi 1.0.4. Local NVIDIA and Tinfoil CPU/release verification ships as hash-checked WASM; users need no compiler, container or native helper. Qualification is narrower than an architecture target.
 
+**Tinfoil v3 qualification:** A closed-gate appraisal on Node 24.22.1 hit a native WASM `CHECK` in `UnregisterWasmAllocation` (`jit_page_->allocations_.erase(addr) == 1`). The signature matches [nodejs/node#66366](https://github.com/nodejs/node/issues/66366). The [v3 qualification target](../procedures/live-validation.md#tinfoil-worker-qualification) is Node 26.15.0, whose V8 includes the [wrapper lifetime fix](https://github.com/v8/v8/commit/9b8ca54d5a6b6c615eb7ad6d9e2bdca7f8cb1a81). This observation does not establish the cause of every crash or guarantee stability on Node 26.
+
 | Scope | Support / qualification |
 | --- | --- |
 | Desktop WASM hosts and owned TLS transport | [Verifier CI](../../.github/workflows/wasm-verifiers.yml) covers Linux/macOS/Windows, x64/ARM64, Node and Bun; these checks do not send inference |
@@ -21,7 +23,7 @@ Use the locked Node 24 workspace and Pi 1.0.4. Local NVIDIA and Tinfoil CPU/rele
 | Whole provider request | Default/max 600 seconds; a smaller caller timeout applies; [run()](../../packages/core/src/provider.ts) |
 | NEAR automatic selection | Direct discovery: up to 2 seconds within catalog refresh. When both routes compete, each gets at most 30 seconds or half the remaining request timeout, whichever is shorter. All Direct hosts share its budget. [Selection](../providers/nearai.md#discovery-and-diagnosis) |
 | Tinfoil public direct discovery/appraisal | At most eight reachable candidates; 16 concurrent TCP probes, 3 seconds each; 120-second per-candidate cap; [selection](../../packages/tinfoil/src/public-session.ts) |
-| Tinfoil v3 gateway selection | Up to eight sequential anonymous [replica picks](../../packages/tinfoil/src/replica.ts) within the existing route budget, 120 seconds each, 2 MiB per envelope; exclude at most seven prior 1–63 byte labels. No reseal or second send. |
+| Tinfoil v3 gateway selection | Up to eight sequential anonymous [replica picks](../../packages/tinfoil/src/replica.ts) within the route budget, 120 elapsed seconds each, 2 MiB per envelope; exclude at most seven prior 1–63 byte labels. No reseal or second send. |
 | Tinfoil admission | Minimum of check +60 seconds, challenge +300 seconds and both witness timestamps +7 days; rechecked at dispatch/TLS handoff |
 | Tinfoil appraisal reuse | `appraisal=reuse` only: same route, model and policy, until 5 seconds before admission expiry; in memory, reusable only after a response body is read to a clean end with every frame authenticated; unavailable while its dispatch is unfinished; [selection](../../packages/tinfoil/src/public-session.ts) |
 | Tinfoil classic immutable cache | 96 MiB / 128 entries; [cache](../../packages/tinfoil/src/public-build.ts) |

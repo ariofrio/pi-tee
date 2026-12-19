@@ -19,6 +19,8 @@ Bun reads TypeScript directly: replace `node --env-file=... --import tsx` with `
 
 ## Tinfoil worker qualification
 
+For v3 use Node 26.15.0 for both the harness and child Pi process. Record the runtime, disable core dumps (`ulimit -c 0` on supported shells) and retain runtime security defaults. A [native WASM failure was observed on Node 24.22.1](../reference/support-limits.md); a crash is a stop, not permission to repeat an uncertain dispatch.
+
 `--public-builds` alone exercises the automatic production extension; it does not qualify a specific route or worker generation. `--public-builds-candidate` is an isolated adapter test, not production-route qualification. A pinned run requires exactly one route and one generation. **V3 qualification is blocked while the compiled release gate is closed.** Once authorized and built with the reviewed gate change, run these separately:
 
 ```sh
