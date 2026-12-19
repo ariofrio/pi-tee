@@ -42,6 +42,8 @@ For G1, every serving device must authenticate with fresh nonce-matching signed 
 | `GB100 A01 GSP BROM` | 1–8 | SPT for one; MPT for several | `595.71.05` / `97.00.D9.00.35` |
 | `GB110 A01 GSP BROM` | 1–8 | SPT for one; MPT for several | `595.71.05` / `97.10.64.00.0C` |
 
+The [local verifier](../../tools/nvidia-verifier/README.md) authenticates legacy opaque-data v1 and NVDAOD v2. For v2, require claims 4.0 with no opaque RIM mismatches and read the signed raw device mode (ID 36, type `0x85`) on every GPU. [Field interpretation and validation](../evidence/client/2026-12-19-nvdaod.md).
+
 [GPU_POLICIES / checkGpuAppraisal() / rateGpuAppraisal()](../../packages/core/src/gpu-appraisal.ts) apply the same rules to local and NRAS verdicts. Authenticated unrevoked below-floor firmware, nonce-only association and Hopper PPCIe with unattested NVSwitches are G2 gaps; incomplete serving coverage is G3. NEAR/Chutes/Privatemode cannot raise G3 using provider-assembled lists or successful individual checks.
 
 Floors are the oldest signed, unrevoked versions seen at qualification, not a total security ranking or a promise that all newer versions are safe. Reference matching and revocation still apply. Worker-selected still-valid collateral can lag a new revocation until expiry; the [Tinfoil contract](../contracts/tinfoil-public-builds.md#client-session-and-limits) records the observed validity limits.

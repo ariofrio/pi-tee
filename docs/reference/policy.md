@@ -30,7 +30,7 @@ Only `build=publisher-workflow` and `review=none` are implemented. Other build/r
 
 Code below `public-release` forces `egress=any` and prohibits `build` and `review`. `host=stale` forces `gpu=unchecked`. The name must match both categories: public-build names require public code; provider-trust names require private or provider-controlled code. Host-excluding names require `host=current,gpu=verified`; host-trusting names require at least one weaker value. Contradictions, unknown values, duplicate axes and malformed settings are rejected with an explanation. These rules leave 35 combinations of the four axes.
 
-With `gpu=unchecked`, `verifier=nras` warns that it has no admission effect. NEAR, Chutes and Privatemode remain G3 and never contact NRAS. Opt-in NRAS for Tinfoil uses the [same GPU gates and added service trust](../security-model.md#admission-and-selection).
+With `gpu=unchecked`, `verifier=nras` warns that it has no admission effect. NEAR, Chutes and Privatemode remain G3 and never contact NRAS. Opt-in NRAS for Tinfoil uses the [same GPU gates and added service trust](../security-model.md#admission-and-selection). It requests 3.0 claims and rejects [NVDAOD v2](hardware-policy.md#nvidia-gpus) before submission; it does not fall back to local verification.
 
 ## Appraisal reuse
 
