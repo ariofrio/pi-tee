@@ -2,8 +2,8 @@ import {
   assessRoute, createTeeProvider, resolvePolicy, type SecurityPolicy,
   TeeError, type PolicyMode,
 } from "pi-tee-core";
-import { openRatedPublicWorkerTransport, type WorkerSelection } from "./public-session.js";
-import { GATEWAY_LIMITATIONS, openRatedGatewayTransport } from "./gateway.js";
+import { appraiseDirectCandidates, openRatedPublicWorkerTransport, type WorkerSelection } from "./public-session.js";
+import { appraiseGatewayCandidates, GATEWAY_LIMITATIONS, openRatedGatewayTransport } from "./gateway.js";
 import { classicRepo, WORKER_MODELS, V3_DISPATCH_ENABLED } from "./worker-profile.js";
 import { PUBLIC_BUILD_PROFILE_ENABLED } from "./public-policy.js";
 import { openRatedRouterTransport, ROUTER_POTENTIAL, type RouterSeams } from "./router.js";
@@ -54,10 +54,12 @@ export function createTinfoilProvider(options: {
     openSdkTransport: async () => { throw new TeeError("TEE_POLICY_ROUTE_REJECTED"); },
     routes: [
       ...(route === "router" || route === "gateway" || !PUBLIC_BUILD_PROFILE_ENABLED ? [] : [{ id: "tinfoil-direct", potential: publicPotential, limitations: ["Intel OutOfDate TDX workers are skipped under every policy because the pinned verifier rejects them during authentication."], modelIds: WORKER_MODELS,
+        appraiseCandidates: async (request: WorkerRequest) => appraiseDirectCandidates(request.signal, request.model.id, request.policy, selection(request, true)),
         openSession: async (request: WorkerRequest) => openRatedPublicWorkerTransport(request.signal, request.model.id, request.policy, selection(request, true)),
       }]),
       ...(route !== "auto" && route !== "gateway" || !PUBLIC_BUILD_PROFILE_ENABLED ? [] : [{ id: "tinfoil-gateway", potential: { ...publicPotential, route: "tinfoil-gateway" }, modelIds: WORKER_MODELS,
         ...(route === "auto" ? { fallbackFor: "tinfoil-direct", preferenceReason: "Direct exposes the API key and metadata to fewer parties." } : {}),
+        appraiseCandidates: async (request: WorkerRequest) => appraiseGatewayCandidates(request.signal, request.model.id, request.policy, undefined, selection(request, false)),
         openSession: async (request: WorkerRequest) => openRatedGatewayTransport(request.signal, request.model.id, request.policy, undefined, selection(request, false)),
       }]),
       ...(route === "direct" || route === "direct-public" || route === "gateway" ? [] : [{ id: "tinfoil-router", potential: ROUTER_POTENTIAL,

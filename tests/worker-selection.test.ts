@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { RouteRejection, TeeError, parsePolicy } from "pi-tee-core";
-import { reuseAfterCompleteResponse, selectPublicWorker } from "../packages/tinfoil/src/public-session.js";
+import { collectPublicWorkers, reuseAfterCompleteResponse, selectPublicWorker } from "../packages/tinfoil/src/public-session.js";
 
 const keys = (host: string, level: 1 | 2 = 1) => ({ tls: "a".repeat(64), hpke: "b".repeat(64), publicBuild: { host, checkedAt: Date.now(), expiresAt: Date.now() + 60000 },
   security: { route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: level, gpu: 1, egress: 2, build: 3, review: 3, observed: [host] } } as any);
@@ -114,6 +114,35 @@ test("appraisal=reuse serves later requests from an appraisal whose dispatch com
   (await select(reuse, "short")).settle(true);
   await select(reuse, "short");
   assert.equal(appraised.length, 10, "an appraisal close to its admission expiry is not reused");
+});
+
+test("unpicked workers do not lease keys; only the final winner may publish a reusable appraisal", async () => {
+  let count = 0;
+  const deps = { discover: async () => ["a", "b"], reachable: async (hosts: string[]) => hosts,
+    appraise: async (_model: string, host: string) => keys(host, ++count % 2 ? 2 : 1) };
+  const parent = new AbortController();
+  const collect = () => collectPublicWorkers("glm-5-3", parent.signal, deps,
+    parsePolicy("public-builds-trust-host,egress=metadata,appraisal=reuse"), "reuse-test");
+  const initial = await collect();
+  assert.equal(initial.length, 2);
+  const runner = initial[1]!;
+  const settle = runner.claim();
+  assert.equal((await collect()).length, 2, "unfinished leases are private");
+  settle(true);
+  const [a] = await collect(), [b] = await collect();
+  assert.equal(count, 4, "unpicked cached candidates remain available");
+  assert.equal(a!.host, runner.host);
+  assert.equal(a!.keys.publicBuild.expiresAt, runner.keys.publicBuild.expiresAt);
+  assert.equal(a!.available(), true);
+  const finish = b!.claim();
+  assert.equal(a!.available(), false);
+  assert.throws(() => a!.claim());
+  assert.throws(() => b!.claim());
+  finish(true);
+  assert.equal(a!.available(), false, "a later cache generation cannot revive a stale candidate");
+  const [c] = await collect();
+  parent.abort();
+  assert.throws(() => c!.claim());
 });
 
 const lease = () => { const settled: boolean[] = []; return { settled, settle: (complete: boolean) => { settled.push(complete); } }; };

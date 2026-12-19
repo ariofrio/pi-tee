@@ -18,6 +18,8 @@ These are dated observations and source investigations. A passing run qualifies 
 
 ## Tinfoil
 
+Earlier live runs do not qualify the revised [worker selection and lease handling](../providers/tinfoil.md). The [offline route](../../tests/route-security.test.ts) and [reuse](../../tests/worker-selection.test.ts) regressions cover expiry during competing appraisals; serving qualification requires [separate pinned runs](../procedures/live-validation.md) for direct and gateway.
+
 | Record / receipts | Observation date / scope | Limits |
 | --- | --- | --- |
 | [V3 combined appraisal](tinfoil/2026-12-19-v3-combined.md) | 2026-12-19; nine gateway and three direct H1/G1 samples with signed device modes, plus current-host and single-GPU negatives | Supersedes the previous v3 GPU incompatibility for this sample with the integrated local verifier. Not a serving or inference qualification. |

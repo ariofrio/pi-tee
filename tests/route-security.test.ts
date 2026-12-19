@@ -189,6 +189,83 @@ test("an expired route cannot displace a still-valid worker at final ranking", a
   assert.equal(integration.getReport().routeDecisions?.find(d => d.route === direct.route)?.accepted, false);
 });
 
+test("only the final unexpired worker is leased across route boundaries; never reroute after opening", async () => {
+  const digest = "a".repeat(64);
+  const original = Date.now;
+  for (const id of ["tinfoil-direct", "tinfoil-gateway"]) {
+    for (const policy of ["trust-provider-and-host", "public-builds-trust-host,egress=metadata"]) {
+      for (const outcome of ["immediate", "equal", "unequal", "expired", "cancel", "lost-lease", "bad-model", "ineligible", "expire-on-open", "open-failure", "abort-on-open"]) {
+        const start = original(), caller = new AbortController();
+        let now = start, ratings = 0;
+        Date.now = () => now;
+        try {
+          const sent: string[] = [], opened: string[] = [], closed: string[] = [];
+          const transport = (name: string) => ({
+            fetch: async () => { sent.push(name); return new Response(null, { status: 422 }); },
+            dispose: () => { closed.push(name); },
+          });
+          const make = (name: string, host: 1 | 2, ttl: number) => ({
+            security: { ...direct, route: id, host, observed: [name] },
+            admission: { model: model.id, profile: "synthetic", authorityPolicyDigest: digest,
+              workloadDigest: digest, platformDigest: digest, cvmManifestDigest: digest, imageDigest: digest, configDigest: digest,
+              checkedAt: start, expiresAt: start + ttl },
+            available: () => outcome !== "lost-lease" || name !== "first" || now === start,
+            openTransport: async () => {
+              opened.push(name);
+              if (outcome === "expire-on-open") now = start + ttl;
+              if (outcome === "open-failure") throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
+              if (outcome === "abort-on-open") caller.abort();
+              return transport(name);
+            },
+          });
+          const first = make("first", outcome === "equal" ? 2 : 1, 10000);
+          const other = make("other", 2, 60000);
+          const integration = createTeeProvider({
+            id: "test", name: "Test", baseUrl: model.baseUrl, apiKeyEnv: "TEST_KEY", policy,
+            parseCatalog: () => [model], catalogFetch: async () => Response.json({ data: [model] }), assumptions: [],
+            openSdkTransport: async () => { throw Error(); },
+            routes: [{ id, potential: first.security,
+              appraiseCandidates: async () => outcome === "equal" ? [first, other] : [other, first],
+              openSession: async () => { ratings++; return { security: first.security, transport: transport("rating") }; },
+            }, { id: "other-route", potential: { ...direct, route: "other-route" }, openSession: async () => {
+              if (outcome === "cancel") caller.abort();
+              if (outcome === "bad-model") first.admission.model = "different";
+              if (outcome === "ineligible") first.security.cpuVerified = false;
+              if (outcome !== "immediate" && outcome !== "expire-on-open")
+                now += outcome === "expired" ? 60000 : ["unequal", "equal"].includes(outcome) ? 10000 : 1;
+              throw new TeeError("TEE_ATTESTATION_REJECTED");
+            } }, { id: router.route, potential: router, openSession: async () => ({ security: router, transport: transport("router") }) }],
+          });
+          await integration.initializeCatalog();
+          const catalog = await integration.discoverRatings("synthetic", caller.signal);
+          const rating = await catalog.routes[0]!.appraise(model.id, policy, caller.signal);
+          assert.equal(rating.security.route, id);
+          assert.deepEqual(closed.splice(0), ["rating"]);
+          const result = await integration.provider.streamSimple(model, normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] }),
+            { apiKey: "synthetic", signal: caller.signal, maxRetries: 4 }).result();
+          const fallback = policy === "trust-provider-and-host";
+          const failedOpen = ["expire-on-open", "open-failure", "abort-on-open"].includes(outcome);
+          const winner = ["cancel", "expired"].includes(outcome) ? [] : [outcome === "immediate" || failedOpen ? "first" : "other"];
+          assert.equal(ratings, 1);
+          assert.deepEqual(opened, winner, id + " " + outcome);
+          assert.deepEqual(sent, outcome === "expired" && fallback ? ["router"] : failedOpen ? [] : winner);
+          assert.deepEqual(closed.sort(), [...(outcome === "open-failure" ? [] : winner), ...(fallback && outcome !== "cancel" ? ["router"] : [])].sort());
+          if (outcome === "cancel" || outcome === "abort-on-open") { assert.equal(result.stopReason, "aborted"); continue; }
+          const decisions = integration.getReport().routeDecisions!;
+          assert.equal(decisions.filter(d => d.route === id).length, 1);
+          const worker = decisions.find(d => d.route === id)!;
+          if (outcome === "expired") assert.equal(worker.accepted, false);
+          else if (!failedOpen) {
+            assert.ok(worker.picked);
+            assert.deepEqual(worker.security?.observed, winner);
+            assert.equal(worker.security?.host, outcome === "immediate" ? 1 : 2);
+          }
+        } finally { Date.now = original; }
+      }
+    }
+  }
+});
+
 test("an expired rated session cannot send a prompt", async () => {
   let sent = false;
   const model: Model<"openai-completions"> = { id: "m", provider: "test", name: "M", api: "openai-completions", baseUrl: "https://test.example/v1", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };

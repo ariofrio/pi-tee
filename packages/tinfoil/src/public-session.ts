@@ -1,6 +1,6 @@
 import { randomInt } from "node:crypto";
 import { connect as netConnect } from "node:net";
-import { assessRoute, compareRoutes, parsePolicy, withAbort, RouteRejection, TeeError, type SecurityPolicy, type PublicBuildProfile, type SdkTransport } from "pi-tee-core";
+import { assessRoute, compareRoutes, parsePolicy, withAbort, RouteRejection, TeeError, type SecurityPolicy, type PublicBuildProfile, type PublicRouteCandidate, type SdkTransport } from "pi-tee-core";
 import { openEncryptedWorkerTransport } from "./direct.js";
 import { PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, PUBLIC_BUILD_PROFILE_ID } from "./public-policy.js";
 import { appraiseWorker } from "./worker-appraisal.js";
@@ -77,31 +77,46 @@ function probe(host: string, signal: AbortSignal): Promise<boolean> {
 
 /** `scope` names the route; without it, every call appraises afresh. */
 export async function selectPublicWorker(model: string, parent: AbortSignal, deps: Partial<SelectionDeps> = {}, policy: SecurityPolicy = parsePolicy(), scope?: string) {
+  const [worker] = await collectPublicWorkers(model, parent, deps, policy, scope);
+  if (!worker) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
+  return { host: worker.host, keys: worker.keys, settle: worker.claim() };
+}
+
+export async function collectPublicWorkers(model: string, parent: AbortSignal, deps: Partial<SelectionDeps>, policy: SecurityPolicy, scope?: string) {
   const { budget } = deps;
   const signal = budget ? AbortSignal.any([parent, budget.signal]) : parent;
   const outOfTime = () => budget && (budget.signal.aborted || performance.now() >= budget.deadline);
   parent.throwIfAborted();
   if (outOfTime()) throw new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
   const reuseKey = scope !== undefined && policy.appraisal === "reuse" ? JSON.stringify([scope, model, { ...policy, warnings: undefined }]) : undefined;
-  // The selection is leased to one dispatch. Settling it complete makes it
-  // reusable; anything else, or never settling, leaves it out of the cache.
-  const lease = (entry: { host: string; keys: WorkerKeys }) => {
-    let settled = false;
-    return (complete: boolean) => {
-      if (settled) return;
-      settled = true;
-      if (complete && reuseKey !== undefined) reusable.set(reuseKey, entry);
-    };
+  // Looking at a cached worker must not consume it. Claim atomically only
+  // after the final comparison; never reuse a lease from a later generation.
+  const offer = (entry: { host: string; keys: WorkerKeys }, keys = entry.keys, cached = false) => {
+    let claimed = false;
+    const available = () => !claimed && !parent.aborted && Date.now() < keys.publicBuild.expiresAt - (cached ? REUSE_MARGIN_MS : 0)
+      && (!cached || reusable.get(reuseKey!) === entry);
+    return { host: entry.host, keys, available, claim() {
+      parent.throwIfAborted();
+      if (!available()) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
+      claimed = true;
+      if (cached) reusable.delete(reuseKey!);
+      lastHealthy.set(model, entry.host);
+      let settled = false;
+      return (complete: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (complete && reuseKey !== undefined) reusable.set(reuseKey, { ...entry });
+      };
+    } };
   };
   for (const [key, entry] of reusable) if (Date.now() >= entry.keys.publicBuild.expiresAt - REUSE_MARGIN_MS) reusable.delete(key);
   const stored = reuseKey === undefined ? undefined : reusable.get(reuseKey);
   if (stored) {
     signal.throwIfAborted();
-    reusable.delete(reuseKey!);
     const checkedAt = new Date(stored.keys.publicBuild.checkedAt).toISOString();
     const keys = { ...stored.keys, security: { ...stored.keys.security, observed: [...stored.keys.security.observed,
       `Reused the appraisal checked at ${checkedAt} (appraisal=reuse): this request sent no fresh challenge and rechecked no CPU, GPU, revocation, key or freshness evidence.`] } };
-    return { host: stored.host, keys, settle: lease(stored) };
+    return [offer(stored, keys, true)];
   }
   let claimedTag: string | undefined, expectedV3: boolean | undefined;
   const discover = deps.discover ?? (async (model: string, signal: AbortSignal) => {
@@ -157,12 +172,9 @@ export async function selectPublicWorker(model: string, parent: AbortSignal, dep
   }
   parent.throwIfAborted();
   const now = Date.now();
-  const best = qualified.filter(candidate => candidate.keys.publicBuild.expiresAt > now)
-    .sort((a, b) => compareRoutes(a.keys.security, b.keys.security))[0];
-  if (best) {
-    lastHealthy.set(model, best.host);
-    return { ...best, settle: lease(best) };
-  }
+  const valid = qualified.filter(candidate => candidate.keys.publicBuild.expiresAt > now)
+    .sort((a, b) => compareRoutes(a.keys.security, b.keys.security));
+  if (valid.length) return valid.map(entry => offer(entry));
   if (qualified.length) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
   throw (bestRejected && new RouteRejection(bestRejected)) ?? rejection ?? unavailable ?? new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
 }
@@ -205,15 +217,36 @@ export function reuseAfterCompleteResponse(signal: AbortSignal, transport: SdkTr
     } };
 }
 
-export async function openRatedPublicWorkerTransport(signal: AbortSignal, model: string, policy: SecurityPolicy, selection: WorkerSelection = { dispatch: false }) {
-  if (!isPublicModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
-  const { host, keys, settle } = await selectPublicWorker(model, signal, selection, policy, "tinfoil-direct");
-  const { platform: _platform, gpus: _gpus, ...admission } = keys.publicBuild;
+export function deferWorker(signal: AbortSignal, worker: Awaited<ReturnType<typeof collectPublicWorkers>>[number],
+  security: PublicRouteCandidate["security"], model: string, profile: string, authorityPolicyDigest: string,
+  open: () => Promise<SdkTransport>): PublicRouteCandidate {
+  const { platform: _platform, gpus: _gpus, ...admission } = worker.keys.publicBuild;
   return {
-    security: keys.security,
-    admission: { profile: PUBLIC_BUILD_PROFILE_ID, model, authorityPolicyDigest: PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, ...admission },
-    transport: reuseAfterCompleteResponse(signal, await openEncryptedWorkerTransport(signal, host, keys, keys.publicBuild.expiresAt, PUBLIC_BUILD_BASE_URL), settle),
+    security, admission: { profile, model, authorityPolicyDigest, ...admission },
+    available: worker.available,
+    async openTransport() {
+      const settle = worker.claim();
+      try { return reuseAfterCompleteResponse(signal, await open(), settle); }
+      catch (error) { settle(false); throw error; }
+    },
   };
+}
+
+export async function openBestWorker(candidates: readonly PublicRouteCandidate[]) {
+  const best = candidates.find(candidate => candidate.available());
+  if (!best) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
+  return { security: best.security, admission: best.admission, transport: await best.openTransport() };
+}
+
+export async function appraiseDirectCandidates(signal: AbortSignal, model: string, policy: SecurityPolicy, selection: WorkerSelection = { dispatch: false }) {
+  if (!isPublicModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
+  const workers = await collectPublicWorkers(model, signal, selection, policy, "tinfoil-direct");
+  return workers.map(worker => deferWorker(signal, worker, worker.keys.security, model, PUBLIC_BUILD_PROFILE_ID, PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST,
+    () => openEncryptedWorkerTransport(signal, worker.host, worker.keys, worker.keys.publicBuild.expiresAt, PUBLIC_BUILD_BASE_URL)));
+}
+
+export async function openRatedPublicWorkerTransport(...args: Parameters<typeof appraiseDirectCandidates>) {
+  return openBestWorker(await appraiseDirectCandidates(...args));
 }
 
 /** SDK-policy route over the same appraisal. */

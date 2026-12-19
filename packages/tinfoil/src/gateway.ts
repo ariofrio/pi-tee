@@ -3,7 +3,7 @@ import { withAbort, fetchUpstream, readBoundedBody, record, RouteRejection, TeeE
 import { classicRepo, workerProject, V3_DISPATCH_ENABLED, WORKER_MODELS } from "./worker-profile.js";
 import { openEncryptedGatewayTransport, TINFOIL_GATEWAY_BASE_URL } from "./direct.js";
 import { appraiseWorker, WORKER_HOST } from "./worker-appraisal.js";
-import { reuseAfterCompleteResponse, selectPublicWorker, type WorkerSelection } from "./public-session.js";
+import { collectPublicWorkers, deferWorker, openBestWorker, type WorkerSelection } from "./public-session.js";
 import { PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, PUBLIC_BUILD_PROFILE_ID } from "./public-policy.js";
 
 export const GATEWAY_LIMITATIONS = [
@@ -38,14 +38,18 @@ async function gatewayCandidates(model: string, signal: AbortSignal, fetch = glo
   } catch (error) { signal.throwIfAborted(); throw new TeeError("TEE_WORKER_DISCOVERY_UNAVAILABLE", undefined, error instanceof TeeError ? error.upstream : undefined); }
 }
 
-export async function openRatedGatewayTransport(signal: AbortSignal, model: string, policy: SecurityPolicy,
+export async function openRatedGatewayTransport(...args: Parameters<typeof appraiseGatewayCandidates>) {
+  return openBestWorker(await appraiseGatewayCandidates(...args));
+}
+
+export async function appraiseGatewayCandidates(signal: AbortSignal, model: string, policy: SecurityPolicy,
   appraise = (model: string, host: string, signal: AbortSignal, expectedV3: boolean) => appraiseWorker({ model, host, expectedV3,
     signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]), policy, attestationRelay: "inference-gateway.tinfoil.sh" }),
   selection: WorkerSelection = { dispatch: false },
 ) {
   if (!gatewayModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
   let expectedV3 = false;
-  const { host, keys, settle } = await selectPublicWorker(model, signal, {
+  const workers = await collectPublicWorkers(model, signal, {
     ...selection,
     discover: async (model, signal) => {
       const candidates = await gatewayCandidates(model, signal);
@@ -59,15 +63,13 @@ export async function openRatedGatewayTransport(signal: AbortSignal, model: stri
     if (error instanceof RouteRejection) throw new RouteRejection({ ...error.security, route: "tinfoil-gateway" });
     throw error;
   });
-  const { platform: _platform, gpus: _gpus, ...admission } = keys.publicBuild;
-  return {
-    security: { ...keys.security, route: "tinfoil-gateway", observed: [...keys.security.observed,
+  return workers.map(worker => deferWorker(signal, worker, {
+    ...worker.keys.security, route: "tinfoil-gateway", observed: [...worker.keys.security.observed,
       "TLS terminates at the unattested billing gateway, authenticated by WebPKI. It receives the API key, model and routing headers; bodies are sealed to the freshly appraised worker's own HPKE key.",
       "Gateway is a fallback when no equally strong direct worker qualifies: direct exposes the key and metadata to fewer parties.",
       `A 412 means the sealed worker is unavailable; this dispatch fails without a resend. A new request performs fresh selection and appraisal${policy.appraisal === "reuse" ? " unless appraisal=reuse keeps this one, which only a response read to its end does" : ""}.`,
       ...GATEWAY_LIMITATIONS,
-    ] },
-    admission: { profile: `${PUBLIC_BUILD_PROFILE_ID}-gateway`, model, authorityPolicyDigest: gatewayAuthorityDigest, ...admission },
-    transport: reuseAfterCompleteResponse(signal, await openEncryptedGatewayTransport(signal, host, keys, model, keys.publicBuild.expiresAt), settle),
-  };
+    ],
+  }, model, `${PUBLIC_BUILD_PROFILE_ID}-gateway`, gatewayAuthorityDigest,
+    () => openEncryptedGatewayTransport(signal, worker.host, worker.keys, model, worker.keys.publicBuild.expiresAt)));
 }
