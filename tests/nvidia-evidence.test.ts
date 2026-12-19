@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { sign } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { runNvidiaVerifier } from "../packages/core/src/nvidia-verifier.js";
+import { checkGpuAppraisal, GPU_POLICIES } from "../packages/core/src/gpu-appraisal.js";
 import { test } from "node:test";
+import { runNrasVerifier } from "../packages/core/src/nras.js";
 import { acceptedProbe, changedMode, freshGpuEvidence, GpuEvidenceUnavailable, nearDirectSource, nearGatewaySource, tinfoilGemmaSource } from "../scripts/research/nvidia-evidence.js";
 import { collateralOracle } from "../scripts/research/nvidia-collateral.js";
 import { parseHopperGpuMode } from "../packages/core/src/gpu-mode.js";
-import { claim, nonce, report } from "./gpu-fixture.js";
+import { claim, nonce, report, verdict } from "./gpu-fixture.js";
 
 // Source selection for the live NVIDIA collateral check. Everything here is
 // synthetic: the stub stands in for provider endpoints at the fetch seam.
@@ -198,6 +203,108 @@ test("a single-device collateral probe must reproduce the authenticated device, 
   assert.equal(check({ ...reference, "x-nvidia-gpu-driver-version": "570.00.00" }), false);
   assert.equal(check({ ...reference, "x-nvidia-gpu-vbios-rim-signature-verified": false }), false);
   assert.equal(check({ ...reference, "x-nvidia-gpu-driver-rim-cert-chain": {} }), false);
+});
+
+// A synthetic transcript with a real measurement block and an intentionally
+// mismatched request nonce. No NVIDIA identities, keys or captured reports.
+function transcript(opaque: number[]) {
+  const request = Buffer.alloc(37);
+  request.set([0x11, 0xe0, 1, 255]);
+  const block = [1, 1, 4, 0, 0, 1, 0, 0];
+  return Buffer.concat([request, Buffer.from([0x11, 0x60, 0, 0, 1, block.length, 0, 0, ...block]),
+    Buffer.alloc(32), Buffer.from([opaque.length, 0, ...opaque]), Buffer.alloc(96)]);
+}
+const header = [...Buffer.from("NVDAOD"), 0, 0, 2, 0, 0, 0];
+const typed = (id: number, type: number, ...data: number[]) => [id, 0, type, 0, data.length, 0, ...data];
+const version = typed(34, 0x86, 0, 2);
+const feature = (mode: number) => typed(36, 0x85, mode, 0);
+const v2 = (mode: number) => [...header, ...version, ...feature(mode)];
+const legacy = [34, 0, 2, 0, 1, 0, 36, 0, 2, 0, 0, 0];
+// The SDK's existing count and switch-PDI decoders return InternalError
+// for incomplete elements, distinct from the envelope parser's 503.
+const misaligned = [
+  [...v2(SPT), ...typed(12, 0x84, 1)], [...legacy, 12, 0, 1, 0, 1], [...legacy, 22, 0, 1, 0, 1],
+];
+const malformed = [
+  ...[0, 5, 6, 7, 8, 11].map(i => v2(SPT).map((b, j) => i === j ? b ^ 1 : b)),
+  ...[0, 1, 3].map(major => [...header.slice(0, 8), major, 0, 0, 0, ...feature(SPT)]),
+  header.slice(0, 11), header, [...header, ...legacy], v2(SPT).slice(12),
+  [...header, ...version], [...header, ...typed(34, 0x86, 1, 0), ...feature(SPT)],
+  [...header, ...typed(34, 0x85, 0, 2), ...feature(SPT)], [...v2(SPT), ...version],
+  [...v2(SPT), ...feature(MPT)], [...v2(SPT), ...feature(SPT)], v2(3),
+  ...[0, 5, 0x86, 0x87].map(type => [...header, ...typed(36, type, 0, 0)]),
+  ...[[], [0], [0, 1], [1, 0, 0]].map(data => [...header, ...typed(36, 0x85, ...data)]),
+  [...header, 36, 0, 0x85, 1, 2, 0, 0, 0], [...v2(SPT), 3], v2(SPT).slice(0, -1),
+  [...v2(SPT), ...typed(37, 0x86, 1, 0)], [...v2(SPT), ...typed(6, 0x86, 1)],
+  [...v2(SPT), ...typed(255, 0x82, 1)], [...v2(SPT), ...typed(4, 0x82)],
+  [...legacy, ...legacy], [34, 0, 2, 0, 2, 0, ...legacy.slice(6)],
+];
+
+test("NVDAOD uses the header major and a unique raw device-mode field; never retry another layout", () => {
+  for (const [mode, name] of [[SPT, "spt"], [MPT, "mpt"], [PPCIE, "ppcie"]] as const) {
+    const item = { ...gpu("BLACKWELL", mode, nonce), evidence: transcript(v2(mode)).toString("base64") };
+    assert.equal(parseHopperGpuMode(item.evidence), name);
+    assert.equal(changedMode(item).evidence, transcript(v2(mode === MPT ? SPT : MPT)).toString("base64"));
+  }
+  const compatible = [...header.slice(0, 9), 1, 2, 0, ...feature(SPT)];
+  assert.equal(parseHopperGpuMode(transcript(compatible).toString("base64")), "spt");
+  assert.equal(parseHopperGpuMode(transcript(legacy).toString("base64")), "spt");
+  for (const [index, fields] of [...malformed, ...misaligned].entries())
+    assert.throws(() => parseHopperGpuMode(transcript(fields).toString("base64")), /TEE_GPU_MODE_REJECTED/, String(index));
+});
+
+test("the same count-dependent mode and signed claim checks apply across opaque versions", () => {
+  const item = (mode: number) => ({ arch: "BLACKWELL", evidence: transcript(v2(mode)).toString("base64") });
+  const first = gpu("BLACKWELL", MPT, nonce);
+  const v4 = { ...claim(1), "x-nvidia-gpu-claims-version": "4.0", "x-nvidia-mismatch-opaque-data-records": null };
+  const check = (second: number, claims: unknown[] = [claim(0), v4]) =>
+    checkGpuAppraisal(GPU_POLICIES, verdict(claims), [first, item(second)], nonce, 2);
+  check(MPT);
+  const probe = (claims: unknown) => acceptedProbe({ result_code: 0, claims: [claims] }, nonce,
+    { ...first, evidence: item(MPT).evidence }, v4, 2);
+  assert.ok(probe(v4));
+  assert.equal(probe(claim(1)), false);
+  assert.equal(probe({ ...v4, "x-nvidia-mismatch-opaque-data-records": [{ id: 37 }] }), false);
+  for (const mode of [SPT, PPCIE]) assert.throws(() => check(mode), /TEE_GPU_MODE_REJECTED/);
+  for (const changes of [{ measres: "failure" }, { "x-nvidia-gpu-claims-version": "3.0" },
+    { "x-nvidia-mismatch-opaque-data-records": undefined }, { "x-nvidia-mismatch-opaque-data-records": [{ id: 37 }] }])
+    assert.throws(() => check(MPT, [claim(0), { ...v4, ...changes }]), /TEE_GPU_POLICY_REJECTED/);
+  assert.throws(() => checkGpuAppraisal(GPU_POLICIES, verdict([v4]), [item(MPT)], nonce, 1), /TEE_GPU_MODE_REJECTED/);
+});
+
+test("the legacy remote claims path never submits an NVDAOD report", async () => {
+  let calls = 0;
+  const evidence = [gpu("BLACKWELL", MPT, nonce), { ...gpu("BLACKWELL", MPT, nonce), evidence: transcript(v2(MPT)).toString("base64") }];
+  await assert.rejects(runNrasVerifier({ evidence, nonce, signal: AbortSignal.timeout(5000),
+    fetch: async () => { calls++; throw Error(); } }), /TEE_GPU_POLICY_REJECTED/);
+  assert.equal(calls, 0);
+});
+
+test("WASM verifies the original signature, parses both formats, and fails before collateral on synthetic evidence", { timeout: 120000 }, async () => {
+  const cert = spawnSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:secp384r1",
+    "-nodes", "-days", "1", "-subj", "/CN=synthetic", "-keyout", "-", "-out", "-"], { encoding: "utf8" });
+  assert.equal(cert.status, 0);
+  const privateKey = cert.stdout.match(/-----BEGIN (?:EC )?PRIVATE KEY-----[\s\S]+?-----END (?:EC )?PRIVATE KEY-----/)![0];
+  const certificate = Buffer.from(cert.stdout.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/)![0] + "\n").toString("base64");
+  const run = async (fields: number[], damaged = false) => {
+    const bytes = transcript(fields);
+    sign("sha384", bytes.subarray(0, -96), { key: privateKey, dsaEncoding: "ieee-p1363" }).copy(bytes, bytes.length - 96);
+    if (damaged) bytes[bytes.length - 98]! ^= 1;
+    const evidence = [{ arch: "HOPPER", nonce, evidence: bytes.toString("base64"), certificate }];
+    const checked = await runNvidiaVerifier({ evidence, nonce, signal: AbortSignal.timeout(30000), collateralOrigin: "http://127.0.0.1:1" });
+    assert.notEqual(checked.code, 0);
+    return JSON.parse(checked.stdout).result_code;
+  };
+  const driver = [...Buffer.from("595.71.05")], bios = Array(8).fill(0);
+  const versions = [...typed(3, 0x86, ...driver), ...typed(6, 0x86, ...bios)];
+  // Only a successfully parsed report can reach the nonce comparison (504).
+  assert.equal(await run([...legacy, 3, 0, driver.length, 0, ...driver, 6, 0, 8, 0, ...bios]), 504);
+  assert.equal(await run([...v2(SPT), ...versions], true), 508);
+  assert.equal(await run([...v2(SPT), ...versions]), 504);
+  assert.equal(await run([...header, ...versions, ...feature(MPT), ...typed(37, 0x87, 1, 0)]), 504);
+  for (const [index, fields] of malformed.entries())
+    assert.equal(await run(fields), 503, String(index));
+  for (const fields of misaligned) assert.equal(await run(fields), 2);
 });
 
 test("changes only the signed mode field, for both SPT and MPT", () => {

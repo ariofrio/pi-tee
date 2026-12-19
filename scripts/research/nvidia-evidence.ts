@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readBoundedBody } from "../../packages/core/src/transport.js";
 import { CERTIFICATE_CHAINS, GPU_POLICIES, gpuVersionsAllowed, REQUIRED_CLAIMS, requiredGpuMode } from "../../packages/core/src/gpu-appraisal.js";
-import { parseHopperGpuMode } from "../../packages/core/src/gpu-mode.js";
+import { gpuModeField, parseHopperGpuMode } from "../../packages/core/src/gpu-mode.js";
 import { NEAR_BASE_URL } from "../../packages/nearai/src/catalog.js";
 import { NEAR_DIRECT_HOST, NEAR_ENDPOINT_REGISTRY } from "../../packages/nearai/src/discovery.js";
 import { discoverTinfoilWorkers } from "../../packages/tinfoil/src/worker-discovery.js";
@@ -196,25 +196,22 @@ export function acceptedProbe(result: any, nonce: string, evidence: GpuEvidence,
       assert.equal(chain["x-nvidia-cert-status"], "valid"); assert.equal(chain["x-nvidia-cert-ocsp-status"], "good");
       assert.equal(chain["x-nvidia-cert-ocsp-response-valid"], true); assert.equal(chain["x-nvidia-cert-ocsp-nonce-matches"], true);
     }
-    assert.equal(parseHopperGpuMode(evidence.evidence), requiredGpuMode(GPU_POLICIES, c.hwmodel, count));
+    const field = gpuModeField(evidence.evidence);
+    if (field.v2) {
+      assert.equal(c["x-nvidia-gpu-claims-version"], "4.0");
+      assert.equal(c["x-nvidia-mismatch-opaque-data-records"], null);
+    }
+    assert.equal(field.mode, requiredGpuMode(GPU_POLICIES, c.hwmodel, count));
     return true;
   } catch { return false; }
 }
 
 /** Change the signed mode field to a different mode. */
 export function changedMode(evidence: GpuEvidence): GpuEvidence {
-  const original = parseHopperGpuMode(evidence.evidence), bytes = Buffer.from(evidence.evidence, "base64");
-  let offset = 37 + 8 + bytes.readUIntLE(42, 3) + 32;
-  const end = offset + 2 + bytes.readUInt16LE(offset); offset += 2;
-  while (offset < end) {
-    const tag = bytes.readUInt16LE(offset), length = bytes.readUInt16LE(offset + 2); offset += 4;
-    if (tag === 36) {
-      bytes.fill(0, offset, offset + length); bytes[offset] = original === "mpt" ? 0 : 1;
-      const changed = { ...evidence, evidence: bytes.toString("base64") };
-      assert.notEqual(parseHopperGpuMode(changed.evidence), original);
-      return changed;
-    }
-    offset += length;
-  }
-  throw Error("Missing signed GPU mode");
+  const { mode, modeOffset } = gpuModeField(evidence.evidence);
+  const bytes = Buffer.from(evidence.evidence, "base64");
+  bytes[modeOffset] = mode === "mpt" ? 0 : 1;
+  const changed = { ...evidence, evidence: bytes.toString("base64") };
+  assert.notEqual(parseHopperGpuMode(changed.evidence), mode);
+  return changed;
 }

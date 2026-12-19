@@ -22,7 +22,7 @@ test("NRAS authenticates every detached device token and its overall digest befo
     const url = new URL(new Request(input).url); calls.push(url.href);
     return Response.json(url.pathname.includes("jwks") ? { keys: [jwk] } : response);
   };
-  const result = await runNrasVerifier({ evidence: [{ arch: "HOPPER", evidence: "synthetic", certificate: "synthetic", nonce }], nonce, signal: AbortSignal.timeout(10000), fetch });
+  const result = await runNrasVerifier({ evidence: [{ arch: "HOPPER", evidence: report(0), certificate: "synthetic", nonce }], nonce, signal: AbortSignal.timeout(10000), fetch });
   assert.equal(result.code, 0);
   assert.equal(JSON.parse(result.stdout).claims[0].ueid, "synthetic-device");
   assert.ok(calls.every(url => url.startsWith(issuer + "/")));
@@ -32,7 +32,7 @@ test("NRAS authenticates every detached device token and its overall digest befo
     [["JWT", await token({ eat_nonce: "bb".repeat(32), "x-nvidia-overall-att-result": true, submods: { "GPU-0": ["DIGEST", ["SHA-256", digest]] } })], { "GPU-0": device }],
     [["JWT", await token({ eat_nonce: nonce, "x-nvidia-overall-att-result": false, submods: { "GPU-0": ["DIGEST", ["SHA-256", digest]] } })], { "GPU-0": device }],
     [["JWT", await token({ eat_nonce: nonce, "x-nvidia-overall-att-result": true, submods: { "GPU-0": ["DIGEST", ["SHA-256", "00".repeat(32)]] } })], { "GPU-0": device }],
-  ]) await assert.rejects(runNrasVerifier({ evidence: [{ arch: "HOPPER" }], nonce, signal: AbortSignal.timeout(10000), fetch: async input => Response.json(String(input).includes("jwks") ? { keys: [jwk] } : bad) }), /TEE_GPU_POLICY_REJECTED/);
+  ]) await assert.rejects(runNrasVerifier({ evidence: [{ arch: "HOPPER", evidence: report(0) }], nonce, signal: AbortSignal.timeout(10000), fetch: async input => Response.json(String(input).includes("jwks") ? { keys: [jwk] } : bad) }), /TEE_GPU_POLICY_REJECTED/);
 });
 
 

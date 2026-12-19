@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createLocalJWKSet, jwtVerify } from "jose";
 import { readBoundedBody } from "./transport.js";
+import { gpuModeField } from "./gpu-mode.js";
 import { TeeError } from "./policy.js";
 
 const ISSUER = "https://nras.attestation.nvidia.com";
@@ -10,6 +11,9 @@ export async function runNrasVerifier(options: { evidence: { arch?: unknown; evi
   try {
     const fetch = options.fetch ?? globalThis.fetch;
     if (!/^[a-f0-9]{64}$/.test(options.nonce) || !options.evidence.length || options.evidence.length > 8) throw Error();
+    // This path requests legacy 3.0 claims. They cannot attest v2 opaque
+    // floors. Reject before disclosing any device in the batch.
+    if (options.evidence.some(item => gpuModeField(item.evidence as string).v2)) throw Error();
     const responses = await Promise.all([
       fetch(`${ISSUER}/v4/attest/gpu`, { method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify({ arch: options.evidence[0]!.arch, nonce: options.nonce, evidence_list: options.evidence, claims_version: "3.0" }), signal: options.signal, redirect: "error" }),

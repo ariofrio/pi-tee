@@ -1,4 +1,4 @@
-import { parseHopperGpuMode } from "./gpu-mode.js";
+import { gpuModeField } from "./gpu-mode.js";
 import { TeeError } from "./policy.js";
 
 /**
@@ -90,7 +90,11 @@ export function checkGpuAppraisal(table: GpuPolicyTable, checked: { code: number
         chain["x-nvidia-cert-ocsp-response-valid"] === true && chain["x-nvidia-cert-ocsp-nonce-matches"] === true, "TEE_GPU_POLICY_REJECTED");
     }
     // NVIDIA's verifier authenticated the report bytes carrying this field.
-    requireCondition(parseHopperGpuMode(evidence[index]!.evidence as string) === mode, "TEE_GPU_MODE_REJECTED");
+    const field = gpuModeField(evidence[index]!.evidence as string);
+    // Legacy claims cannot establish comparison of the RIM's opaque SVN floors.
+    if (field.v2) requireCondition(c["x-nvidia-gpu-claims-version"] === "4.0" &&
+      c["x-nvidia-mismatch-opaque-data-records"] === null, "TEE_GPU_POLICY_REJECTED");
+    requireCondition(field.mode === mode, "TEE_GPU_MODE_REJECTED");
   });
 }
 
