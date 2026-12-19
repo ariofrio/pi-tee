@@ -347,20 +347,28 @@ export function createTeeProvider(definition: ProviderDefinition) {
       let captured: { baseUrl?: string; fetch: typeof globalThis.fetch };
       if (definition.routes) {
         const decisions: RouteDecision[] = [];
-        type Choice = RouteSession | PublicRouteCandidate;
+        // Tag by the adapter entry point, never by properties on an untrusted result.
+        type Choice = { lazy: false; session: RouteSession } | { lazy: true; session: PublicRouteCandidate };
         const groups: { route: TeeRouteDefinition; choices: Choice[]; decision: RouteDecision }[] = [];
         const eager: SdkTransport[] = [];
         try {
           const routes = definition.routes;
           // Recheck at each comparison: a later route's appraisal can
           // outlive the first worker's evidence or its cache generation.
-          const strongest = (a: Choice, b: Choice) => compareRoutes(a.security, b.security);
+          const strongest = (a: Choice, b: Choice) => compareRoutes(a.session.security, b.session.security);
+          const checkedAdmission = (choice: Choice) => {
+            const value = choice.session.admission;
+            if (choice.lazy && (!value || !Object.hasOwn(choice.session, "admission") || "transport" in choice.session))
+              throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
+            checkAdmission(value, canonical);
+            return value;
+          };
           const current = (route: TeeRouteDefinition, choices: Choice[]) => choices.filter(choice => {
-            if (!evaluateSession(route, requestPolicy, choice.security).accepted) return false;
-            if ("transport" in choice) return !expired(choice.transport) &&
-              (!choice.admission || choice.admission.expiresAt > Date.now());
-            if (!choice.available()) return false;
-            try { checkAdmission(choice.admission, canonical); } catch { return false; }
+            if (!evaluateSession(route, requestPolicy, choice.session.security).accepted) return false;
+            if (!choice.lazy) return !expired(choice.session.transport) &&
+              (!choice.session.admission || choice.session.admission.expiresAt > Date.now());
+            if (!choice.session.available()) return false;
+            try { checkedAdmission(choice); } catch { return false; }
             return true;
           }).sort(strongest)[0];
           const appraise = async (route: TeeRouteDefinition) => {
@@ -368,7 +376,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
             if (!routeAvailable(route, canonical)) return;
             const preferred = route.fallbackFor && groups.find(group => group.route.id === route.fallbackFor);
             const best = preferred && current(preferred.route, preferred.choices);
-            if (best && compareRoutes(best.security, route.potential) <= 0) {
+            if (best && compareRoutes(best.session.security, route.potential) <= 0) {
               decisions.push({ route: route.id, accepted: false, picked: false, reason: `Not appraised: ${route.fallbackFor} qualifies. ${route.preferenceReason ?? "Preferred route qualifies."}`, trusts: [], gaps: [] });
               return;
             }
@@ -382,15 +390,22 @@ export function createTeeProvider(definition: ProviderDefinition) {
                 remainingMs: Math.max(0, deadline - performance.now()) };
               let offers: readonly Choice[];
               if (route.appraiseCandidates) {
-                offers = await route.appraiseCandidates(request);
+                const candidates = await route.appraiseCandidates(request);
+                offers = candidates.flatMap(session => {
+                  const choice = { lazy: true, session } as const;
+                  if (typeof session?.available !== "function" || typeof session.openTransport !== "function") return [];
+                  try { checkedAdmission(choice); } catch { return []; }
+                  return [choice];
+                });
+                if (candidates.length && !offers.length) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
               } else {
                 const session = await route.openSession({ ...request, apiKey });
                 eager.push(session.transport);
-                offers = [session];
+                offers = [{ lazy: false, session }];
               }
-              const choices = offers.filter(choice => evaluateSession(route, requestPolicy, choice.security).accepted)
+              const choices = offers.filter(choice => evaluateSession(route, requestPolicy, choice.session.security).accepted)
                 .sort(strongest);
-              const first = choices[0] ?? offers[0];
+              const first = (choices[0] ?? offers[0])?.session;
               if (!first) throw new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
               const decision = { ...evaluateSession(route, requestPolicy, first.security), picked: false, notes: first.notes };
               decisions.push(decision);
@@ -426,7 +441,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
               decision.reason = "TEE_PUBLIC_SESSION_REJECTED";
               continue;
             }
-            Object.assign(decision, evaluateSession(route, requestPolicy, best.security), { notes: best.notes });
+            Object.assign(decision, evaluateSession(route, requestPolicy, best.session.security), { notes: best.session.notes });
             sessions.push(best);
           }
           sessions.sort(strongest);
@@ -434,21 +449,22 @@ export function createTeeProvider(definition: ProviderDefinition) {
           report.routeDecisions = decisions;
           if (!picked) throw new TeeError(groups.length ? "TEE_PUBLIC_SESSION_REJECTED" : "TEE_POLICY_ROUTE_REJECTED");
           checkDeadline();
-          admission = picked.admission && Object.freeze(structuredClone(picked.admission));
-          checkAdmission(admission, canonical);
+          const verified = checkedAdmission(picked);
+          admission = verified && Object.freeze(structuredClone(verified));
           // Selection ends here. No retry or fallback on open, expiry or send failure.
-          transport = "transport" in picked ? picked.transport : await picked.openTransport();
+          transport = picked.lazy ? await picked.session.openTransport() : picked.session.transport;
           checkDeadline();
           checkAdmission(admission, canonical);
           if (expired(transport)) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
           captured = { baseUrl: transport.baseUrl, fetch: transport.fetch };
+          const { security } = picked.session;
           for (const decision of decisions.filter(d => d.accepted)) {
-            decision.picked = decision.route === picked.security.route;
-            const other = sessions.find(s => s.security.route === decision.route)?.security;
-            const axis = other && ROUTE_AXES.find(axis => picked.security[axis] !== other[axis]);
+            decision.picked = decision.route === security.route;
+            const other = sessions.find(s => s.session.security.route === decision.route)?.session.security;
+            const axis = other && ROUTE_AXES.find(axis => security[axis] !== other[axis]);
             decision.reason = decision.picked
               ? `Picked: meets all thresholds; strongest by code, then host, gpu, egress${sessions.length ? " among qualifying routes" : " (only qualifying route)"}`
-              : `Qualified; ${picked.security.route} preferred${axis ? ` on ${axis}` : " with equal levels (stable route order)"}`;
+              : `Qualified; ${security.route} preferred${axis ? ` on ${axis}` : " with equal levels (stable route order)"}`;
           }
         } finally { for (const other of eager) if (other !== transport) other.dispose?.(); }
       } else if (requestMode === "public-builds") {

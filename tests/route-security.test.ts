@@ -266,6 +266,48 @@ test("only the final unexpired worker is leased across route boundaries; never r
   }
 });
 
+test("lazy alternatives require admission even when shaped like eager sessions", async () => {
+  for (const parallelRoutes of [false, true]) {
+    for (const mode of ["absent", "undefined", "null", "eager", "changed", "none", "fallback"]) {
+      const opened: string[] = [], sent: string[] = [];
+      const transport = (name: string) => ({ fetch: async () => {
+        sent.push(name);
+        return new Response(null, { status: 422 });
+      } });
+      const now = Date.now(), digest = "a".repeat(64);
+      const admission = { model: model.id, profile: "test", authorityPolicyDigest: digest,
+        workloadDigest: digest, platformDigest: digest, cvmManifestDigest: digest, imageDigest: digest,
+        configDigest: digest, checkedAt: now, expiresAt: now + 60000 };
+      const candidate = (security: RouteSecurity, name: string) => ({
+        security, admission, available: () => true,
+        openTransport: async () => { opened.push(name); return transport(name); },
+      });
+      const bad: any = candidate(direct, "invalid");
+      if (mode === "absent") delete bad.admission;
+      else if (mode === "changed") bad.available = () => { bad.admission = undefined; return true; };
+      else if (mode === "eager") bad.transport = transport("smuggled");
+      else bad.admission = mode === "null" ? null : undefined;
+      const alternatives = ["none", "fallback"].includes(mode) ? [bad] : [bad, candidate(genoa, "survivor")];
+      const integration = createTeeProvider({
+        id: "test", name: "Test", baseUrl: model.baseUrl, apiKeyEnv: "TEST_KEY", policy: "trust-provider-and-host",
+        parseCatalog: () => [model], catalogFetch: async () => Response.json({}), assumptions: [], parallelRoutes,
+        openSdkTransport: async () => { throw Error(); },
+        routes: [{ id: direct.route, potential: direct, appraiseCandidates: async () => alternatives,
+          openSession: async () => { throw Error("unexpected eager path"); } },
+          ...(mode === "fallback" ? [{ id: router.route, potential: router, fallbackFor: direct.route,
+            openSession: async () => ({ security: router, transport: transport("legacy") }) }] : [])],
+      });
+      await integration.initializeCatalog();
+      await integration.provider.streamSimple(model, normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] }),
+        { apiKey: "synthetic" }).result();
+      const expected = mode === "none" || mode === "fallback" ? [] : ["survivor"];
+      assert.deepEqual(opened, expected, mode);
+      assert.deepEqual(sent, mode === "fallback" ? ["legacy"] : expected, mode);
+      assert.equal(integration.getReport().routeDecisions!.find(d => d.route === direct.route)?.accepted, expected.length > 0);
+    }
+  }
+});
+
 test("an expired rated session cannot send a prompt", async () => {
   let sent = false;
   const model: Model<"openai-completions"> = { id: "m", provider: "test", name: "M", api: "openai-completions", baseUrl: "https://test.example/v1", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
