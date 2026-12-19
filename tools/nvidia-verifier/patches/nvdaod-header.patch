@@ -1,0 +1,7 @@
+--- a/nv-attestation-sdk-cpp/src/spdm/spdm_opaque_data_parser.cpp
++++ b/nv-attestation-sdk-cpp/src/spdm/spdm_opaque_data_parser.cpp
+@@ -111 +111,3 @@
+-        if (profile != OPAQUE_DATA_REQUIRED_PROFILE) {
++        // pi-tee: require zero padding. Major is checked by the GPU parser;
++        // minor and patch are backward compatible.
++        if (profile != OPAQUE_DATA_REQUIRED_PROFILE || raw_data[11] != 0) {

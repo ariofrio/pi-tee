@@ -1,16 +1,9 @@
 --- a/nv-attestation-sdk-cpp/src/rim.cpp
 +++ b/nv-attestation-sdk-cpp/src/rim.cpp
-@@ -47,10 +47,112 @@
- 
- namespace nvattestation {
- 
+@@ -52,0 +53,102 @@
 +// pi-tee: the certificates of the root's signature, in document order.
 +static const char* const RIM_CERTIFICATES_XPATH = "/ns0:SoftwareIdentity/ds:Signature/ds:KeyInfo/ds:X509Data/ds:X509Certificate";
 +
-     
- // ref: https://github.com/nlohmann/json?tab=readme-ov-file#simplify-your-life-with-macros
- NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(RimResponse, id, rim, request_id, sha256);
- 
 +// pi-tee: require NVIDIA's RIM signature layout: no DTD; one ds:Signature,
 +// the root's last element, holding SignedInfo, SignatureValue and X509Data
 +// certificates; one whole-document reference with the enveloped-signature and
@@ -110,67 +103,31 @@
 +    return Error::Ok;
 +}
 +
- // RimDocumentImpl functions
- 
- Error RimDocument::create_from_rim_data(const std::string &rim_data, RimDocument& out_rim_document) {
-@@ -71,6 +173,12 @@
-         LOG_ERROR(error_msg);
-         return Error::InternalError;
-     }
+@@ -72,0 +175,6 @@
 +    // pi-tee: check the signature layout before any RIM content is read.
 +    xmlNodePtr signature = nullptr;
 +    Error layout_error = get_signature_node(doc.get(), signature);
 +    if (layout_error != Error::Ok) {
 +        return layout_error;
 +    }
-     out_rim_document.m_rim_data = rim_data;
-     out_rim_document.m_doc = std::move(doc);
- 
-@@ -104,12 +212,14 @@
-         return Error::InternalError;
-     }
- 
+@@ -106 +214,2 @@
 -    if(xmlXPathRegisterNs(x_path_ctx.get(), BAD_CAST "ds", BAD_CAST RimDocument::XML_DSIG_NAMESPACE_URI) != 0) {
 +    if(xmlXPathRegisterNs(x_path_ctx.get(), BAD_CAST "ds", BAD_CAST RimDocument::XML_DSIG_NAMESPACE_URI) != 0 ||
 +            xmlXPathRegisterNs(x_path_ctx.get(), BAD_CAST "ns0", BAD_CAST RimDocument::ISO_19770_SCHEMA_NAMESPACE_URI) != 0) {
-         LOG_ERROR("Failed to register namespace");
-         return Error::InternalError;
-     }
- 
+@@ -111 +220,2 @@
 -    auto x_path_obj = nv_unique_ptr<xmlXPathObject>(xmlXPathEvalExpression(BAD_CAST "//ds:X509Certificate", x_path_ctx.get()));
 +    // pi-tee: read certificates from the signature's X509Data only.
 +    auto x_path_obj = nv_unique_ptr<xmlXPathObject>(xmlXPathEvalExpression(BAD_CAST RIM_CERTIFICATES_XPATH, x_path_ctx.get()));
-     if (!x_path_obj) {
-         LOG_ERROR("Failed to get X509Certificate XPath object");
-         return Error::InternalError;
-@@ -173,7 +283,8 @@
-     }
- 
-     // Find the Meta element with colloquialVersion attribute
+@@ -175 +285,2 @@
 -    auto x_path_obj = nv_unique_ptr<xmlXPathObject>(xmlXPathEvalExpression(BAD_CAST "//ns0:Meta[@colloquialVersion]", x_path_ctx.get()));
 +    // pi-tee: read the root's Meta only.
 +    auto x_path_obj = nv_unique_ptr<xmlXPathObject>(xmlXPathEvalExpression(BAD_CAST "/ns0:SoftwareIdentity/ns0:Meta[@colloquialVersion]", x_path_ctx.get()));
-     if (!x_path_obj) {
-         LOG_ERROR("Failed to get Meta XPath object");
-         return Error::RimInvalidSchema;
-@@ -185,8 +296,8 @@
-         return Error::RimInvalidSchema;
-     }
- 
+@@ -187,2 +298,2 @@
 -    if (nodes->nodeNr == 0) {
 -        LOG_ERROR("No Meta element with colloquialVersion attribute found in RIM data");
 +    if (nodes->nodeNr != 1) {
 +        LOG_ERROR("Expected exactly 1 Meta element with colloquialVersion attribute, found " << nodes->nodeNr);
-         return Error::RimInvalidSchema;
-     }
- 
-@@ -199,6 +310,34 @@
-     }
- 
-     out_version = std::string(reinterpret_cast<const char*>(version_attr.get()));
-+    return Error::Ok;
-+}
-+
+@@ -203,0 +315,28 @@
 +// pi-tee: returns the first X509Certificate exactly as get_cert_chain() uses it.
 +static Error get_first_x509_certificate_pem(xmlDocPtr doc, const char* dsig_namespace, std::string& out_cert) {
 +    auto x_path_ctx = nv_unique_ptr<xmlXPathContext>(xmlXPathNewContext(doc));
@@ -196,13 +153,10 @@
 +    out_cert = "-----BEGIN CERTIFICATE-----\n"
 +               + std::string(reinterpret_cast<const char*>(content.get())) +
 +               "-----END CERTIFICATE-----";
-     return Error::Ok;
- }
- 
-@@ -220,10 +359,11 @@
-         return Error::InternalError;
-     }
- 
++    return Error::Ok;
++}
++
+@@ -222,4 +361,5 @@
 -    xmlNodePtr node = xmlSecFindNode(root, xmlSecNodeSignature, xmlSecDSigNs);
 -    if (node == nullptr) {
 -        LOG_ERROR("Failed to find signature node in RIM file");
@@ -212,13 +166,7 @@
 +    Error layout_error = get_signature_node(m_doc.get(), node);
 +    if (layout_error != Error::Ok) {
 +        return layout_error;
-     }
- 
-     nv_unique_ptr<xmlSecDSigCtx> d_sig_ctx(xmlSecDSigCtxCreate(keys_mngr.get()));
-@@ -236,11 +376,37 @@
-     // we verify cert chain in a different method, so set the appropriate flag here to disable that.
-     d_sig_ctx->keyInfoReadCtx.flags |= XMLSEC_KEYINFO_FLAGS_X509DATA_DONT_VERIFY_CERTS;
- 
+@@ -238,2 +378,22 @@
 -    if (xmlSecDSigCtxVerify(d_sig_ctx.get(), node) < 0) {
 -        LOG_ERROR("Failed to verify signature");
 +    // pi-tee: verify with the public key of the same leaf certificate that
@@ -243,45 +191,27 @@
 +            xmlSecDSigCtxEnableReferenceTransform(d_sig_ctx.get(), xmlSecTransformInclC14N11Id) < 0 ||
 +            xmlSecDSigCtxEnableReferenceTransform(d_sig_ctx.get(), xmlSecTransformSha384Id) < 0) {
 +        LOG_ERROR("Failed to restrict RIM reference transforms");
-         return Error::InternalError;
-     }
- 
+@@ -242,0 +403,6 @@
 +    if (xmlSecDSigCtxVerify(d_sig_ctx.get(), node) < 0) {
 +        // pi-tee: report verification failures as signature rejections.
 +        LOG_ERROR("Failed to verify signature with the RIM leaf certificate");
 +        return Error::RimInvalidSignature;
 +    }
 +
-     if (d_sig_ctx->status != xmlSecDSigStatusSucceeded) {
-         // RIM signature is not valid
-         LOG_ERROR("RIM signature is not valid");
-@@ -309,7 +475,8 @@
-     }
- 
-     // Query for measurement elements
--    auto x_path_obj = nv_unique_ptr<xmlXPathObject>(xmlXPathEvalExpression(BAD_CAST "//ns0:Resource[@type='Measurement']", x_path_ctx.get()));
-+    // pi-tee: read the root's Payload only.
-+    auto x_path_obj = nv_unique_ptr<xmlXPathObject>(xmlXPathEvalExpression(BAD_CAST "/ns0:SoftwareIdentity/ns0:Payload/ns0:Resource[@type='Measurement']", x_path_ctx.get()));
-     if (!x_path_obj) {
-         LOG_ERROR("Failed to evaluate XPath expression for measurements");
-         return Error::LibXml2Error;
-@@ -414,7 +581,8 @@
-     }
- 
-     // Find the Meta element with ns1:FirmwareManufacturerId attribute
+@@ -302 +468,2 @@
+-    out_xpath_obj = nv_unique_ptr<xmlXPathObject>(xmlXPathEvalExpression(BAD_CAST "//ns0:Resource[@type='Measurement']", out_ctx.get()));
++    // pi-tee: both hashes and opaque floors must come from the root's Payload.
++    out_xpath_obj = nv_unique_ptr<xmlXPathObject>(xmlXPathEvalExpression(BAD_CAST "/ns0:SoftwareIdentity/ns0:Payload/ns0:Resource[@type='Measurement']", out_ctx.get()));
+@@ -427 +594,2 @@
 -    auto x_path_obj = nv_unique_ptr<xmlXPathObject>(xmlXPathEvalExpression(BAD_CAST "//ns0:Meta[@ns1:FirmwareManufacturerId]", x_path_ctx.get()));
 +    // pi-tee: read the root's Meta only.
 +    auto x_path_obj = nv_unique_ptr<xmlXPathObject>(xmlXPathEvalExpression(BAD_CAST "/ns0:SoftwareIdentity/ns0:Meta[@ns1:FirmwareManufacturerId]", x_path_ctx.get()));
-     if (!x_path_obj) {
-         LOG_ERROR("Failed to get Meta XPath object");
-         return Error::RimInvalidSchema;
-@@ -532,7 +700,8 @@
-     error = RimDocument::create_from_rim_data(decoded_rim_data, rim_document);
-     if (error != Error::Ok) {
-         LOG_ERROR("Failed to create RimDocument from RIM data");
+@@ -517,0 +686,4 @@
++    // pi-tee: preserve required response metadata despite SDK 2's optional CoEV fields.
++    if (rim_response.id.empty() || rim_response.request_id.empty() || rim_response.sha256.empty()) {
++        return Error::InternalError;
++    }
+@@ -545 +717,2 @@
 -        return Error::InternalError;
 +        // pi-tee: keep the signature-layout rejection code.
 +        return error == Error::RimInvalidSignature ? error : Error::InternalError;
-     }
-     out_rim_document = std::move(rim_document);
-     return Error::Ok;

@@ -1,0 +1,26 @@
+--- a/nv-attestation-cli/src/main.cpp
++++ b/nv-attestation-cli/src/main.cpp
+@@ -17,0 +18 @@
++// pi-tee: omit CoRIM and token subcommands from the file-evidence build.
+@@ -24 +24,0 @@
+-#include "attest_v2.h"
+@@ -26,2 +25,0 @@
+-#include "verify_token.h"
+-#include "collect_evidence_v2.h"
+@@ -43,2 +40,0 @@
+-    nvattest::EvidenceCollectionV2Options collect_v2_options;
+-    nvattest::AttestV2Options attest_v2_options;
+@@ -46 +41,0 @@
+-    nvattest::VerifyTokenOptions verify_token_options;
+@@ -53,2 +47,0 @@
+-    CLI::App* collect_evidence_v2_subcommand = nvattest::create_collect_evidence_v2_subcommand(app, collect_v2_options);
+-    CLI::App* attest_v2_subcommand = nvattest::create_attest_v2_subcommand(app, attest_v2_options);
+@@ -56 +48,0 @@
+-    CLI::App* verify_token_subcommand = nvattest::create_verify_token_subcommand(app, verify_token_options, evidence_verification_options);
+@@ -70,6 +61,0 @@
+-    } else if (verify_token_subcommand->parsed()) {
+-        return nvattest::handle_verify_token_subcommand(logger, verify_token_options, evidence_verification_options, common_options);
+-    } else if (collect_evidence_v2_subcommand->parsed()) {
+-        return nvattest::handle_collect_evidence_v2_subcommand(logger, collect_v2_options, common_options);
+-    } else if (attest_v2_subcommand->parsed()) {
+-        return nvattest::handle_attest_v2_subcommand(logger, attest_v2_options, common_options);

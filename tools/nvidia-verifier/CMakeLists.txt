@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.25)
-project(pi-tee-nvidia-wasm VERSION 1.2.2 LANGUAGES C CXX)
+project(pi-tee-nvidia-wasm VERSION 2.0.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT DEFINED NVIDIA_SOURCE OR NOT DEFINED PATCHED_SOURCE OR NOT DEFINED REGORUS_SOURCE OR NOT DEFINED REGORUS_LIBRARY)
   message(FATAL_ERROR "Use the locked maintainer build script")
 endif()
 set(sdk "${NVIDIA_SOURCE}/nv-attestation-sdk-cpp")
+set(patched "${PATCHED_SOURCE}/nv-attestation-sdk-cpp/src")
 set(cli "${NVIDIA_SOURCE}/nv-attestation-cli")
 find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
@@ -27,10 +28,10 @@ configure_file("${sdk}/include/nvat.h.in" "include/nvat.h")
 add_library(nvat STATIC
   ${sdk}/src/nvat.cpp ${sdk}/src/attestation.cpp ${sdk}/src/claims.cpp ${sdk}/src/claims_evaluator.cpp
   ${sdk}/src/gpu/evidence.cpp ${sdk}/src/gpu/claims.cpp ${sdk}/src/gpu/verify.cpp
-  ${sdk}/src/spdm/spdm_measurement_records.cpp ${sdk}/src/spdm/spdm_opaque_data_parser.cpp
-  ${sdk}/src/gpu/spdm/gpu_opaque_data_parser.cpp ${sdk}/src/spdm/spdm_req.cpp ${sdk}/src/spdm/spdm_resp.cpp
-  ${sdk}/src/init.cpp ${sdk}/src/log.cpp ${sdk}/src/nv_x509.cpp ${sdk}/src/rego_engine/regorus_rego_engine.cpp
-  ${PATCHED_SOURCE}/nv-attestation-sdk-cpp/src/rim.cpp ${sdk}/src/switch/evidence.cpp ${sdk}/src/switch/claims.cpp ${sdk}/src/switch/verify.cpp
+  ${sdk}/src/spdm/spdm_measurement_records.cpp ${patched}/spdm/spdm_opaque_data_parser.cpp
+  ${patched}/gpu/spdm/gpu_opaque_data_parser.cpp ${sdk}/src/spdm/spdm_req.cpp ${sdk}/src/spdm/spdm_resp.cpp
+  ${patched}/init.cpp ${sdk}/src/log.cpp ${patched}/nv_x509.cpp ${sdk}/src/dice_tcb_info.cpp ${sdk}/src/rego_engine/regorus_rego_engine.cpp
+  ${patched}/rim.cpp ${sdk}/src/switch/evidence.cpp ${sdk}/src/switch/claims.cpp ${sdk}/src/switch/verify.cpp
   ${sdk}/src/verify.cpp ${sdk}/src/switch/spdm/switch_opaque_data_parser.cpp nv-http-host.cpp
   ${sdk}/src/nv_jwt.cpp ${sdk}/src/nv_ocsp.cpp ${sdk}/src/utils.cpp ${sdk}/src/nv_cache.cpp
   collectors-disabled.cpp)
@@ -42,9 +43,9 @@ target_link_libraries(nvat PUBLIC unofficial::xmlsec::xmlsec1 unofficial::xmlsec
   OpenSSL::SSL OpenSSL::Crypto LibXml2::LibXml2 spdlog::spdlog fmt::fmt
   jwt-cpp::jwt-cpp nlohmann_json::nlohmann_json "${REGORUS_LIBRARY}" Threads::Threads ${CMAKE_DL_LIBS})
 
-set(NVATTEST_FULL_VERSION "1.2.2+pi-tee-wasm")
+set(NVATTEST_FULL_VERSION "2.0.0+pi-tee-wasm")
 configure_file("${cli}/src/version_config.h.in" "version_config.h")
-add_executable(nvattest ${cli}/src/main.cpp ${cli}/src/version.cpp ${cli}/src/attest.cpp
+add_executable(nvattest ${PATCHED_SOURCE}/nv-attestation-cli/src/main.cpp ${cli}/src/version.cpp ${cli}/src/attest.cpp
   ${cli}/src/collect_evidence.cpp ${cli}/src/utils.cpp ${cli}/src/logging.cpp)
 target_include_directories(nvattest PRIVATE "${cli}/src" "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(nvattest PRIVATE nvat CLI11::CLI11)

@@ -1,0 +1,33 @@
+--- a/nv-attestation-sdk-cpp/src/init.cpp
++++ b/nv-attestation-sdk-cpp/src/init.cpp
+@@ -17,0 +18 @@
++// pi-tee: no libcurl initialization; all transport goes through the host.
+@@ -23 +23,0 @@
+-#include <curl/curl.h>
+@@ -55,16 +54,0 @@
+-Error handle_init_curl() {
+-    // The first curl_easy_init() performs lazy global init, which is only
+-    // lock-guarded on libcurl >= 7.84 built with atomics. Doing it here
+-    // (already single-threaded) makes the guarantee unconditional.
+-    const CURLcode err = curl_global_init(CURL_GLOBAL_ALL);
+-    if (err != CURLE_OK) {
+-        LOG_ERROR("Failed to initialize libcurl: " << curl_easy_strerror(err));
+-        return Error::CurlInitFailed;
+-    }
+-    return Error::Ok;
+-}
+-
+-void handle_shutdown_curl() {
+-    curl_global_cleanup();
+-}
+-
+@@ -150,6 +133,0 @@
+-        // Initialize curl before xmlsec: curl_global_init also initialises OpenSSL.
+-        err = handle_init_curl();
+-        if (err != Error::Ok) {
+-            return err;
+-        }
+-
+@@ -172,2 +149,0 @@
+-    // After xmlsec: xmlsec's shutdown still uses OpenSSL; defer curl cleanup until after.
+-    handle_shutdown_curl();

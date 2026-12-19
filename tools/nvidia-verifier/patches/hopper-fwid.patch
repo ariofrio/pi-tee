@@ -1,0 +1,22 @@
+--- a/nv-attestation-sdk-cpp/src/nv_x509.cpp
++++ b/nv-attestation-sdk-cpp/src/nv_x509.cpp
+@@ -904,18 +904 @@
+-        // OID 2.23.133.5.4.1 is ambiguous: it may contain either a DiceTcbInfo structure
+-        // (newer devices, 3rd-party) or the legacy CompositeDeviceID structure (Hopper/GH100).
+-        // Try DiceTcbInfo first, then CompositeDeviceId, then raw tail-byte extraction.
+-        Error err = get_fwid_2_23_133_5_4_1_1(data, length, out_fwid, /*silent=*/true);
+-        if (err == Error::Ok) {
+-            return Error::Ok;
+-        }
+-        LOG_DEBUG("OID 2.23.133.5.4.1 did not parse as DiceTcbInfo, trying CompositeDeviceId");
+-        std::vector<uint8_t> der_vec(data, data + length);
+-        CompositeDeviceId composite;
+-        err = CompositeDeviceId::parse_from_der(der_vec, composite);
+-        if (err == Error::Ok) {
+-            out_fwid = composite.fwid().digest();
+-            return Error::Ok;
+-        }
+-        // Final fallback: extract last m_fwid_hash_length bytes as raw digest.
+-        // Some legacy devices and test certs store raw FWID bytes without proper ASN.1 wrapping.
+-        LOG_DEBUG("OID 2.23.133.5.4.1 did not parse as CompositeDeviceId either, using raw tail bytes");
++        // pi-tee: retain the pinned Hopper FWID interpretation; no alternate decoders.

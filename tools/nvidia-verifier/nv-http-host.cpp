@@ -40,7 +40,8 @@ Error NvHttpClient::create(NvHttpClient& out_client, std::string service_key, Ht
 
 size_t NvHttpClient::curl_write_callback(void*, size_t, size_t, void*) { return 0; }
 
-Error NvHttpClient::do_request_as_string(const NvRequest& request, long& out_status, std::string& out_response) const {
+Error NvHttpClient::do_request_as_string(const NvRequest& request, long& out_status, std::string& out_response, std::string* out_content_type) const {
+    if (out_content_type != nullptr) return Error::FeatureNotEnabled;
     out_response.clear();
     const char* method = nullptr;
     switch (request.method) {

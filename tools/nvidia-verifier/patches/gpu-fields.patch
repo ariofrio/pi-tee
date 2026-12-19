@@ -1,0 +1,43 @@
+--- a/nv-attestation-sdk-cpp/src/gpu/spdm/gpu_opaque_data_parser.cpp
++++ b/nv-attestation-sdk-cpp/src/gpu/spdm/gpu_opaque_data_parser.cpp
+@@ -210,0 +211,27 @@
++// pi-tee: keep the legacy ID bound and admit only reviewed typed fields
++// for NVDAOD. The header alone selects v2. Its optional compatibility
++// field 34 must match the SDK transcript's packed v2 marker, not v1.
++static bool valid_gpu_field(uint16_t id, uint16_t kind, const std::vector<uint8_t>& bytes, bool v2) {
++    if (bytes.empty() || id == 0 || id > (v2 ? 37 : 36)) return false;
++    if (id == 36) {
++        if (v2 && (kind != 0x85 || bytes.size() != 2)) return false;
++        uint64_t mode = 0;
++        return bytes.size() <= 8 && read_little_endian(bytes, 0, bytes.size(), mode) && mode <= 2;
++    }
++    if (!v2) return true;
++    switch (id) {
++        case 3: return kind == 0x86 && bytes.size() <= 16;
++        case 6: return kind == 0x86 && bytes.size() == 8;
++        case 11: return kind == 0x82 && bytes.size() == 1;
++        case 12: return kind == 0x84;
++        case 13: return kind == 0x83;
++        case 20: return kind == 0x01 && bytes.size() == 48;
++        case 21: return kind == 0x85 && bytes.size() == 1;
++        case 34: return kind == 0x86 && bytes.size() == 2 && bytes[0] == 0 && bytes[1] == 2;
++        case 37: return kind == 0x87 && bytes.size() == 2;
++        case 4: case 14: case 15: case 16: case 17: case 18: case 19: case 33: case 35:
++            return kind == 0x82;
++        default: return false;
++    }
++}
++
+@@ -245,0 +273,3 @@
++    if (opaque_data_version != (format_version.has_header ? 2U : 1U)) {
++        return Error::GpuEvidenceInvalid;
++    }
+@@ -268,0 +299,4 @@
++        if (out_parser.m_fields.count(field.get_type()) != 0 ||
++            !valid_gpu_field(field.get_type(), field.get_value_type(), *data, format_version.has_header)) {
++            return Error::GpuEvidenceInvalid;
++        }
+@@ -298,0 +333,3 @@
++    }
++    if (out_parser.m_fields.count(static_cast<uint16_t>(GpuOpaqueDataType::FEATURE_FLAG)) == 0) {
++        return Error::GpuEvidenceInvalid;
