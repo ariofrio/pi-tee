@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { fetchUpstream, readBoundedBody, TeeError } from "pi-tee-core";
+import { ProofStore, RestBackoff, proofDirectory, type Source, type Witness } from "./v3-cache.js";
 import { runWorkerV3Helper } from "./wasm-verifiers.js";
 import { INFERENCE_REPO, v3Model } from "./worker-profile.js";
 
@@ -18,7 +19,24 @@ const errors = new Set(["TEE_CPU_POLICY_REJECTED", "TEE_ENVELOPE_REJECTED", "TEE
 // Immutable public artifact bytes only. Never retain challenges, serving
 // keys, appraisals or registry pull tokens.
 // Everything in this cache is reverified for each dispatch.
-const caches = new WeakMap<typeof globalThis.fetch, Map<string, Buffer>>();
+type Memory = { artifacts: Map<string, Buffer>; proofs: Map<string, Buffer> };
+const caches = new WeakMap<typeof globalThis.fetch, Memory>();
+const injectedCaches = new WeakMap<typeof globalThis.fetch, Memory>();
+function encoded(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && Buffer.from(value, "base64").toString("base64") === value;
+}
+
+function cachedSource(value: any): Source | undefined {
+  if (encoded(value?.commit) && encoded(value.tree)) return { commit: value.commit, tree: value.tree };
+}
+
+function cachedWitness(value: any): Witness | undefined {
+  const source = cachedSource(value?.source);
+  if (!source || typeof value.tag !== "string" || !tag.test(value.tag) || typeof value.digest !== "string" ||
+      !digest.test(value.digest) || !encoded(value.attestations) || !encoded(value.blob)) return;
+  return { tag: value.tag, digest: value.digest, source, attestations: value.attestations, blob: value.blob };
+}
+
 function requireValue(condition: unknown, code = rejected): asserts condition {
   if (!condition) throw new TeeError(code);
 }
@@ -26,11 +44,18 @@ function requireValue(condition: unknown, code = rejected): asserts condition {
 export async function verifyV3Artifacts(options: {
   raw: string; model: string; nonce: string; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch;
   allowOutdated: boolean; claimedTag?: string;
+  /** Isolated test delivery never uses the default cache. */
+  persistentCacheDir?: string;
 }, helper = runWorkerV3Helper) {
   const { raw, model, nonce, allowOutdated, signal } = options;
   const fetch = options.evidenceFetch ?? globalThis.fetch;
-  const cache = caches.get(fetch) ?? new Map<string, Buffer>();
-  caches.set(fetch, cache);
+  const injected = !!options.evidenceFetch || helper !== runWorkerV3Helper;
+  const memory = injected ? injectedCaches : caches;
+  const scoped = !options.persistentCacheDir && memory.get(fetch);
+  const { artifacts: cache, proofs } = scoped || { artifacts: new Map<string, Buffer>(), proofs: new Map<string, Buffer>() };
+  if (!options.persistentCacheDir && !scoped) memory.set(fetch, { artifacts: cache, proofs });
+  let store: ProofStore;
+  const rest: typeof fetch = (input, init) => store.github(fetch, input, init);
   // Only the successful witness and its common inputs enter the shared
   // cache. A rejected release or late parallel response stays request-local.
   const common = new Map<string, Buffer>();
@@ -42,24 +67,25 @@ export async function verifyV3Artifacts(options: {
       cache.set(key, bytes);
     }
   }
-  async function get(url: string, opts: { limit?: number; hash?: string; stage?: Map<string, Buffer>; headers?: Record<string, string>; blob?: boolean } = {}) {
+  async function get(url: string, opts: { limit?: number; hash?: string; headers?: Record<string, string>; blob?: boolean } = {}) {
     signal.throwIfAborted();
-    const key = opts.hash ?? (opts.stage ? url : undefined);
+    const key = opts.hash;
     const cached = key && cache.get(key);
     if (cached) return cached;
-    const response = await fetchUpstream(fetch, url, { signal, headers: opts.headers, redirect: opts.blob ? "follow" : "error" }, "evidence", failure);
+    const delivery = url.startsWith("https://api.github.com/") ? rest : fetch;
+    const response = await fetchUpstream(delivery, url, { signal, headers: opts.headers, redirect: opts.blob ? "follow" : "error" }, "evidence", failure);
     const bytes = Buffer.from(await readBoundedBody(response.body, opts.limit ?? 2 * 1024 * 1024, signal));
     if (opts.hash) requireValue(sha256(bytes) === opts.hash, "TEE_PUBLIC_BUILD_SIGNATURE_REJECTED");
-    if (key) (opts.stage ?? common).set(key, bytes);
+    if (key) common.set(key, bytes);
     return bytes;
   }
-  async function source(repo: typeof cvm | typeof INFERENCE_REPO, id: string, stage = common) {
+  async function source(repo: typeof cvm | typeof INFERENCE_REPO, id: string) {
     requireValue(commit.test(id));
     const git = `https://api.github.com/repos/${repo}/git`;
-    const object = await get(`${git}/commits/${id}`, { stage, limit: 256 * 1024 });
+    const object = await get(`${git}/commits/${id}`, { limit: 256 * 1024 });
     const tree = parse(object)?.tree?.sha;
     requireValue(typeof tree === "string" && commit.test(tree));
-    return { commit: b64(object), tree: b64(await get(`${git}/trees/${tree}?recursive=1`, { stage, limit: 1024 * 1024 })) };
+    return { commit: b64(object), tree: b64(await get(`${git}/trees/${tree}?recursive=1`, { limit: 1024 * 1024 })) };
   }
   let anonymous: Promise<string> | undefined;
   async function registry(kind: "manifests" | "blobs", ref: string) {
@@ -102,12 +128,65 @@ export async function verifyV3Artifacts(options: {
     const platform = hints.platform === "tdx" ? "tdx" : "snp";
     const base = "https://images.tinfoil.sh/cvm/tinfoil-";
     const api = `https://api.github.com/repos/${INFERENCE_REPO}`;
-    const [engine, guest, deployed, kernel, igvm, releases] = await Promise.all([
-      source(INFERENCE_REPO, hints.engineCommit), source(cvm, hints.guestCommit), oci(hints.imageDigest),
+    store = new ProofStore(await proofDirectory(injected, options.persistentCacheDir), proofs, signal);
+    const selector = [model, hints.variant, hints.configDigest].join(":");
+    const [deployed, kernel, igvm] = await Promise.all([
+      oci(hints.imageDigest),
       get(`${base}inference-${version}.vmlinuz`, { hash: hints.kernelDigest, limit: 16 << 20 }),
       get(`${base}${platform}-${version}.igvm`, { hash: hints.igvmDigest, limit: 24 << 20 }),
-      get(`${api}/tags?per_page=100`).then(parse),
     ]);
+    const launch = { kernel: b64(kernel), image: b64(igvm) };
+    // Serialize REST misses so a quota response stops this search immediately.
+    // Never derive a network location from a disk record.
+    const [oldEngine, oldGuest, hint] = await Promise.all([
+      store.get("engine", hints.engineCommit).then(cachedSource),
+      store.get("guest", hints.guestCommit).then(cachedSource),
+      store.get("witness", selector).then(cachedWitness),
+    ]);
+    let engine = oldEngine ?? await source(INFERENCE_REPO, hints.engineCommit);
+    let guest = oldGuest ?? await source(cvm, hints.guestCommit);
+    let usingSources = !!oldEngine || !!oldGuest;
+    // A cached witness supplies the proof itself, not a ref to resolve.
+    // The helper authenticates the commit via its release signature and
+    // exact source tree. For discovery also require agreement with the list.
+    async function verify(witness: Witness, sha?: string) {
+      signal.throwIfAborted();
+      const build = await check({ engine, guest, ...deployed, ...launch, witness }, false);
+      signal.throwIfAborted();
+      requireValue(build.model === model && typeof build.sourceCommit === "string" && commit.test(build.sourceCommit) &&
+        (sha === undefined || build.sourceCommit === sha) && build.engineCommit === hints.engineCommit && build.guestCommit === hints.guestCommit &&
+        build.platform === hints.platform && build.configDigest === hints.configDigest && build.imageDigest === hints.imageDigest &&
+        Number.isSafeInteger(build.gpus) && build.gpus > 0 && Date.parse(build.expiresAt) > Date.now());
+      publish(common);
+      await Promise.all([
+        engine !== oldEngine && store.publish("engine", hints.engineCommit, engine),
+        guest !== oldGuest && store.publish("guest", hints.guestCommit, guest),
+        witness !== hint && store.publish("witness", selector, witness),
+      ]);
+      signal.throwIfAborted();
+      requireValue(Date.parse(build.expiresAt) > Date.now(), "TEE_CONFIG_FRESHNESS_REJECTED");
+      return { ...build, repo: INFERENCE_REPO, cvmCommit: build.guestCommit, cvmManifestDigest: build.manifestDigest,
+        digest: build.configDigest, runtimeConfig: { profile: "tinfoil-vllm-v2", gpus: build.gpus, configDigest: build.configDigest },
+        containerBuild: { imageDigest: build.imageDigest } };
+    }
+    // The helper intentionally does not distinguish which checkout failed.
+    // Bypass both cached checkouts at most once; never retry freshness or CPU failure.
+    async function repairSources() {
+      if (oldEngine) engine = await source(INFERENCE_REPO, hints.engineCommit);
+      if (oldGuest) guest = await source(cvm, hints.guestCommit);
+      usingSources = false;
+    }
+    const retryable = ["TEE_RUNTIME_CONFIG_REJECTED", "TEE_PUBLIC_BUILD_SIGNATURE_REJECTED", "TEE_GUEST_SOURCE_REJECTED"];
+    if (hint) {
+      try { return await verify(hint); }
+      catch (err) {
+        signal.throwIfAborted();
+        if (!(err instanceof TeeError) || !retryable.includes(err.code)) throw err;
+        if (err.code === "TEE_GUEST_SOURCE_REJECTED" && usingSources) await repairSources();
+      }
+    }
+
+    const releases = parse(await get(`${api}/tags?per_page=100`));
     requireValue(Array.isArray(releases) && releases.length <= 100, failure);
     const seen = new Set<string>();
     const eligible = releases.filter(entry => {
@@ -116,30 +195,26 @@ export async function verifyV3Artifacts(options: {
       seen.add(entry.name);
       return true;
     });
-    // Tags, raw files and registry names are hints only. Require an
-    // authenticated release tree containing this exact complete file. A
-    // source release need not be the build of the running engine.
+    // A release can witness the complete config without having built its engine.
     let last: unknown;
     for (const { name, commit: { sha } } of eligible.slice(0, 8)) {
       signal.throwIfAborted();
       try {
-        const stage = new Map<string, Buffer>();
-        const blob = await get(`https://raw.githubusercontent.com/${INFERENCE_REPO}/${sha}/model-configs/${model}${hints.variant}.json`, { stage, limit: 1 << 20 });
+        const blob = await get(`https://raw.githubusercontent.com/${INFERENCE_REPO}/${sha}/model-configs/${model}${hints.variant}.json`, { limit: 1 << 20 });
         const id = sha256(await registry("manifests", name));
-        const [tree, attestations] = await Promise.all([source(INFERENCE_REPO, sha, stage), get(`${api}/attestations/sha256:${id}?per_page=100`, { stage })]);
+        const tree = await source(INFERENCE_REPO, sha);
+        const attestations = await get(`${api}/attestations/sha256:${id}?per_page=100`);
         const witness = { tag: name, digest: id, source: tree, attestations: b64(attestations), blob: b64(blob) };
-        const build = await check({ engine, guest, ...deployed, kernel: b64(kernel), image: b64(igvm), witness }, false);
-        requireValue(build.model === model && build.sourceCommit === sha && build.engineCommit === hints.engineCommit && build.guestCommit === hints.guestCommit &&
-          build.platform === hints.platform && build.configDigest === hints.configDigest && build.imageDigest === hints.imageDigest &&
-          Number.isSafeInteger(build.gpus) && build.gpus > 0 && Date.parse(build.expiresAt) > Date.now());
-        publish(common);
-        publish(stage);
-        return { ...build, repo: INFERENCE_REPO, cvmCommit: build.guestCommit, cvmManifestDigest: build.manifestDigest,
-          digest: build.configDigest, runtimeConfig: { profile: "tinfoil-vllm-v2", gpus: build.gpus, configDigest: build.configDigest },
-          containerBuild: { imageDigest: build.imageDigest } };
+        try { return await verify(witness, sha); }
+        catch (err) {
+          if (!(err instanceof TeeError) || err.code !== "TEE_GUEST_SOURCE_REJECTED" || !usingSources) throw err;
+          await repairSources();
+          return await verify(witness, sha);
+        }
       } catch (err) {
         signal.throwIfAborted();
-        if (err instanceof TeeError && ![failure, "TEE_RUNTIME_CONFIG_REJECTED", "TEE_PUBLIC_BUILD_SIGNATURE_REJECTED", "TEE_GUEST_SOURCE_REJECTED"].includes(err.code)) throw err;
+        if (err instanceof TeeError && (err instanceof RestBackoff || (!retryable.includes(err.code) && err.code !== failure) ||
+            err.upstream?.status === 403 || err.upstream?.status === 429)) throw err;
         last = err;
       }
     }
