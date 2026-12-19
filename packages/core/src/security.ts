@@ -4,6 +4,8 @@ export interface RouteSecurity {
   route: string;
   provider: string;
   cpuVerified: boolean;
+  /** Worker verifier path that authenticated this evidence, not a discovery hint. */
+  workerGeneration?: "classic" | "v3";
   code: 1 | 2 | 3;
   host: 1 | 2 | 3;
   gpu: 1 | 2 | 3;

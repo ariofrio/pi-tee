@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { explicitRoute, verifyTinfoilDispatches } from "./live-pi-routes.js";
+import { explicitRoute, qualificationGeneration, QUALIFICATION_POLICY, verifyTinfoilDispatches } from "./live-pi-routes.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -14,10 +14,15 @@ const publicProduction = process.argv.includes("--public-builds");
 const gateway = process.argv.includes("--gateway");
 const direct = process.argv.includes("--direct");
 const pinned = explicitRoute(provider, process.argv.slice(3));
+const generation = qualificationGeneration(provider, process.argv.slice(3), process.env);
+if (generation === "v3") {
+  const { V3_DISPATCH_ENABLED } = await import("../packages/tinfoil/dist/worker-profile.js");
+  assert.ok(V3_DISPATCH_ENABLED, "The compiled v3 dispatch gate is closed.");
+}
 const nearRoute = provider === "nearai" ? pinned : undefined;
 const tinfoilRoute = pinned === "tinfoil-direct" || pinned === "tinfoil-gateway" ? pinned : undefined;
 assert.ok(!publicProduction || (provider === "tinfoil" && !publicCandidate), "Select the production Tinfoil public policy separately from candidate registration.");
-const testPolicy = process.env.PI_TEE_POLICY ?? (publicCandidate || publicProduction ? "public-builds,egress=metadata" : "trust-provider-and-host");
+const testPolicy = generation ? QUALIFICATION_POLICY : process.env.PI_TEE_POLICY ?? (publicCandidate || publicProduction ? QUALIFICATION_POLICY : "trust-provider-and-host");
 const cancelStreaming = process.argv.includes("--cancel-stream");
 const cancelOnly = process.argv.includes("--cancel-only") || cancelStreaming;
 assert.ok(provider === "nearai" || provider === "tinfoil" || provider === "chutes" || provider === "privatemode", "Pass nearai, tinfoil, chutes or privatemode, optionally followed by a model ID.");
@@ -54,7 +59,8 @@ if (tinfoilRoute) await writeFile(entry, `
 import { writeSync } from "node:fs";
 import { createTinfoilProvider } from ${JSON.stringify(resolve("packages/tinfoil/dist/index.js"))};
 export default async function(pi) {
-  const integration = createTinfoilProvider({route:"${tinfoilRoute === "tinfoil-direct" ? "direct" : "gateway"}"});
+  const integration = createTinfoilProvider({route:"${tinfoilRoute === "tinfoil-direct" ? "direct" : "gateway"}",
+    requiredGeneration:"${generation}",policy:"${QUALIFICATION_POLICY}"});
   await integration.initializeCatalog();
   pi.registerProvider(integration.provider);
   // Sample the current dispatch before consuming its response, including RPC cancellation.
@@ -67,7 +73,7 @@ export default async function(pi) {
       writeSync(3, JSON.stringify({type:"live_route_report",dispatch}) + "\\n");
       return;
     }
-    writeSync(3, JSON.stringify({type:"live_route_report",dispatch,route:security.route,
+    writeSync(3, JSON.stringify({type:"live_route_report",dispatch,route:security.route,workerGeneration:security.workerGeneration,
       code:security.code,host:security.host,gpu:security.gpu,egress:security.egress,
       gatewayDisclosed:security.observed.some(value=>value.includes("unattested billing gateway")),
     }) + "\\n");
@@ -215,8 +221,8 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   assert.ok(assistants.length > 0, "Pi produced no completed assistant message.");
   if (tinfoilRoute) {
     assert.equal(metadata, "", "Truncated Tinfoil dispatch metadata.");
-    verifyTinfoilDispatches(tinfoilRoute, assistants.length, tinfoilReports);
-    console.log(`PASS: ${tinfoilRoute} A1/H1/G1/X2 on ${assistants.length} assistant dispatch(es).`);
+    verifyTinfoilDispatches(tinfoilRoute, assistants.length, tinfoilReports, generation!);
+    console.log(`PASS: ${tinfoilRoute} ${generation} A1/H1/G1/X2 on ${assistants.length} assistant dispatch(es).`);
   }
   if (nearRoute) {
     assert.equal(nearReports.length, assistants.length, "Missing NEAR route report.");

@@ -110,6 +110,7 @@ export async function appraiseWorker(options: {
     // gpu=unchecked) may dispatch before GPU integration and independent review.
     if (v3 && !V3_DISPATCH_ENABLED) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     return { tls: tls.data, hpke: hpke.data, security: {
+      workerGeneration: v3 ? "v3" : "classic",
       route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: build.hostLevel, gpu: rating.gpu, egress: 2, build: 3, review: 3, isolationCriteria,
       observed: [options.host, `${build.platform}; ${count} GPUs declared by the authenticated release.`, ...rating.observed,
         ...(build.hostLevel === 2 ? ["AMD firmware is below local floors; authenticated publisher minima and production restrictions still passed."] : []),

@@ -22,6 +22,8 @@ export const TINFOIL_ASSUMPTIONS = [
 export function createTinfoilProvider(options: {
   policy?: PolicyMode;
   route?: "auto" | "router" | "direct" | "direct-public" | "gateway";
+  /** Additional restriction for pinned worker qualification. Never enables a generation. */
+  requiredGeneration?: WorkerSelection["requiredGeneration"];
   catalogFetch?: typeof globalThis.fetch;
   /** Test seams for the router's evidence, verifier and wire. */
   router?: RouterSeams;
@@ -31,16 +33,19 @@ export function createTinfoilProvider(options: {
   }
   const route = options.route ?? "auto";
   if (!["auto", "router", "direct", "direct-public", "gateway"].includes(route)) throw new TeeError("TEE_ROUTE_INVALID");
+  const requiredGeneration = options.requiredGeneration;
+  if (requiredGeneration !== undefined && ((route !== "direct" && route !== "gateway") ||
+      (requiredGeneration !== "v3" && requiredGeneration !== "classic"))) throw new TeeError("TEE_ROUTE_INVALID");
   const publicPotential = { route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1 as const, host: 1 as const, gpu: 1 as const, egress: 2 as const, build: 3 as const, review: 3 as const, observed: [] };
   // Only dispatch supplies remainingMs. Ratings must still measure gated
   // routes. Bound selection separately so it cannot abort an owned stream.
   type WorkerRequest = { signal: AbortSignal; model: { id: string }; policy: SecurityPolicy; remainingMs?: number };
   function selection({ model, policy, remainingMs }: WorkerRequest, direct: boolean): WorkerSelection {
-    if (remainingMs === undefined) return { dispatch: false };
+    if (remainingMs === undefined) return { dispatch: false, requiredGeneration };
     if (!V3_DISPATCH_ENABLED && !classicRepo(model.id, !direct)) {
       throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     }
-    if (route !== "auto") return { dispatch: true };
+    if (route !== "auto") return { dispatch: true, requiredGeneration };
     // Reserve one share each for later eligible routes and the actual send.
     const shares = 2 + Number(direct) + Number(assessRoute(policy, ROUTER_POTENTIAL).accepted);
     const ms = Math.floor(remainingMs / shares);

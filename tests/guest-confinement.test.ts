@@ -282,6 +282,7 @@ test("verifying an oversized or invalid GitHub tree in the background does not d
       verifyGpus: async ({ nonce }) => { await new Promise(r => setTimeout(r, 20)); return verdict([{ ...claim(0), eat_nonce: nonce }]); },
       verifyArtifacts: async options => build(options.repo, { cvmCommit: COMMIT, codeFreshness: new Date(Date.now() - 7 * 86400000 + 100).toISOString() }) });
     assert.equal(result.security.gpu, 1);
+    assert.equal(result.security.workerGeneration, "classic");
     unknownOnly(result.security.isolationCriteria);
     await until(() => requested.includes(urls.tree));
   }

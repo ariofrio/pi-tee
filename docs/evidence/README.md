@@ -18,7 +18,7 @@ These are dated observations and source investigations. A passing run qualifies 
 
 ## Tinfoil
 
-Earlier live runs do not qualify the revised [worker selection and lease handling](../providers/tinfoil.md). The [offline route](../../tests/route-security.test.ts) and [reuse](../../tests/worker-selection.test.ts) regressions cover expiry during competing appraisals; serving qualification requires [separate pinned runs](../procedures/live-validation.md) for direct and gateway.
+Earlier live runs do not qualify the revised [worker selection and lease handling](../providers/tinfoil.md). The [offline route](../../tests/route-security.test.ts) and [reuse](../../tests/worker-selection.test.ts) regressions cover expiry during competing appraisals; serving qualification requires [separate pinned runs](../procedures/live-validation.md#tinfoil-worker-qualification) for direct and gateway. Classic route levels alone cannot qualify v3.
 
 | Record / receipts | Observation date / scope | Limits |
 | --- | --- | --- |

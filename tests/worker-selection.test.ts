@@ -116,6 +116,29 @@ test("appraisal=reuse serves later requests from an appraisal whose dispatch com
   assert.equal(appraised.length, 10, "an appraisal close to its admission expiry is not reused");
 });
 
+test("pinned worker qualification rejects mismatched fresh or reused verified generations before leasing", async () => {
+  for (const generation of ["v3", "classic"] as const) {
+    const policy = parsePolicy("public-builds,egress=metadata,appraisal=reuse");
+    const scope = "pin-" + generation;
+    const deps = { discover: async () => ["a"], reachable: async (hosts: string[]) => hosts,
+      appraise: async () => {
+        const result = keys("a");
+        result.security.workerGeneration = generation;
+        return result;
+      } };
+    const select = (requiredGeneration: "v3" | "classic") => selectPublicWorker("glm-5-3", AbortSignal.timeout(5000),
+      { ...deps, requiredGeneration }, policy, scope);
+    const mismatch = generation === "v3" ? "classic" : "v3";
+    await assert.rejects(select(mismatch), /TEE_ENVELOPE_REJECTED/);
+    (await select(generation)).settle(true);
+    await assert.rejects(select(mismatch), /TEE_ENVELOPE_REJECTED/);
+    const reused = await select(generation);
+    assert.equal(reused.keys.security.workerGeneration, generation);
+    assert.match(reused.keys.security.observed.at(-1)!, /Reused/);
+    reused.settle(false);
+  }
+});
+
 test("unpicked workers do not lease keys; only the final winner may publish a reusable appraisal", async () => {
   let count = 0;
   const deps = { discover: async () => ["a", "b"], reachable: async (hosts: string[]) => hosts,

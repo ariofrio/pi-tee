@@ -205,7 +205,7 @@ test("only the final unexpired worker is leased across route boundaries; never r
             dispose: () => { closed.push(name); },
           });
           const make = (name: string, host: 1 | 2, ttl: number) => ({
-            security: { ...direct, route: id, host, observed: [name] },
+            security: { ...direct, route: id, host, workerGeneration: name === "first" ? "classic" as const : "v3" as const, observed: [name] },
             admission: { model: model.id, profile: "synthetic", authorityPolicyDigest: digest,
               workloadDigest: digest, platformDigest: digest, cvmManifestDigest: digest, imageDigest: digest, configDigest: digest,
               checkedAt: start, expiresAt: start + ttl },
@@ -258,6 +258,7 @@ test("only the final unexpired worker is leased across route boundaries; never r
           else if (!failedOpen) {
             assert.ok(worker.picked);
             assert.deepEqual(worker.security?.observed, winner);
+            assert.equal(worker.security?.workerGeneration, outcome === "immediate" ? "classic" : "v3");
             assert.equal(worker.security?.host, outcome === "immediate" ? 1 : 2);
           }
         } finally { Date.now = original; }

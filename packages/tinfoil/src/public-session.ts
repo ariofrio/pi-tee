@@ -27,6 +27,7 @@ function isPublicModel(model: string) { return WORKER_MODELS.includes(model); }
 type WorkerKeys = Awaited<ReturnType<typeof appraiseWorker>>;
 export type WorkerSelection = {
   dispatch: boolean;
+  requiredGeneration?: "classic" | "v3";
   budget?: { signal: AbortSignal; deadline: number };
 };
 
@@ -83,7 +84,11 @@ export async function selectPublicWorker(model: string, parent: AbortSignal, dep
 }
 
 export async function collectPublicWorkers(model: string, parent: AbortSignal, deps: Partial<SelectionDeps>, policy: SecurityPolicy, scope?: string) {
-  const { budget } = deps;
+  const { budget, requiredGeneration } = deps;
+  const checkGeneration = (keys: WorkerKeys) => {
+    if (requiredGeneration !== undefined && keys.security.workerGeneration !== requiredGeneration)
+      throw new TeeError("TEE_ENVELOPE_REJECTED");
+  };
   const signal = budget ? AbortSignal.any([parent, budget.signal]) : parent;
   const outOfTime = () => budget && (budget.signal.aborted || performance.now() >= budget.deadline);
   parent.throwIfAborted();
@@ -113,6 +118,7 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
   const stored = reuseKey === undefined ? undefined : reusable.get(reuseKey);
   if (stored) {
     signal.throwIfAborted();
+    checkGeneration(stored.keys);
     const checkedAt = new Date(stored.keys.publicBuild.checkedAt).toISOString();
     const keys = { ...stored.keys, security: { ...stored.keys.security, observed: [...stored.keys.security.observed,
       `Reused the appraisal checked at ${checkedAt} (appraisal=reuse): this request sent no fresh challenge and rechecked no CPU, GPU, revocation, key or freshness evidence.`] } };
@@ -151,6 +157,7 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
       const keys = await withAbort(appraise(model, host, signal), signal);
       parent.throwIfAborted();
       if (outOfTime()) break;
+      checkGeneration(keys);
       if (!assessRoute(policy, keys.security).accepted) {
         if (!bestRejected || compareRoutes(keys.security, bestRejected) < 0) bestRejected = keys.security;
         throw new RouteRejection(keys.security);
