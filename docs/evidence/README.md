@@ -22,7 +22,7 @@ Earlier live runs do not qualify the revised [worker selection and lease handlin
 
 | Record / receipts | Observation date / scope | Limits |
 | --- | --- | --- |
-| [V3 GitHub delivery](tinfoil/2026-12-19-v3-delivery.md) | 2026-12-19; eight REST requests cold and zero warm for two fresh Safeguard checks, witness tampering and approval enforcement | Delivery only. No new serving or GPU qualification. |
+| [V3 GitHub delivery](tinfoil/2026-12-19-v3-delivery.md) | 2026-12-19; eight REST requests cold and zero warm for two fresh Safeguard checks, witness tampering, approval enforcement and offline writer recovery | Delivery only. No new serving or GPU qualification. |
 | [V3 combined appraisal](tinfoil/2026-12-19-v3-combined.md) | 2026-12-19; nine gateway and three direct H1/G1 samples with signed device modes, plus current-host and single-GPU negatives | Supersedes the previous v3 GPU incompatibility for this sample with the integrated local verifier. Not a serving or inference qualification. |
 | [V3 worker verification](tinfoil/2026-12-19-v3-worker.md) | 2026-12-18–19; 71 chat/safety replays and nine fresh CPU/software appraisals through the v3 WASM helper | Registry receipts are vetoes, not config authority. NVIDIA exit 503 on the two fresh GPU checks. No v3 production admission or inference; classic qualifications do not transfer. |
 | [Workload investigation](tinfoil/workload.md), [measurement metadata](tinfoil/tinfoil-workload-evidence.json), [build inputs](tinfoil/tinfoil-build-inputs.json) | 2026-10-07; Gemma deployment, guest build, RTMR calculation, Nix input inventory and OCI trace | Public-publisher attribution, not independent image rebuild or complete runtime inventory. Original native/OrbStack setup is historical. |

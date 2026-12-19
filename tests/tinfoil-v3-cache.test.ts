@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
+import { ProofStore, RestBackoff, proofDirectory } from "../packages/tinfoil/src/v3-cache.js";
 
 async function directory(t: TestContext) {
   await mkdir(".scratch/work", { recursive: true });
@@ -125,6 +128,108 @@ test("a directory redirected during verification receives no staged proof", posi
   await mkdir(dir + "-other", { mode: 0o700 });
   assert.deepEqual((await run(dir, "swap")).results, ["ok"]);
   assert.deepEqual(await readdir(dir + "-other"), []);
+});
+
+const api = "https://api.github.com/";
+const childArgs = ["--import", "tsx", "tests/fixtures/tinfoil-v3-writer.ts"];
+const short = () => new Response(null, { status: 429, headers: { "retry-after": "120" } });
+
+test("REST backoff starts at receipt and a later short limit cannot shorten a competing deadline", posix, async t => {
+  const start = 1800000000000;
+  const clock = Date.now;
+  let now = start;
+  Date.now = () => now;
+  try {
+    for (const mode of ["slow", "memory", "disk"]) {
+      const dir = await directory(t);
+      const root = await proofDirectory(true, dir);
+      const memory = new Map<string, Buffer>();
+      const store = new ProofStore(mode === "memory" ? undefined : root, memory, new AbortController().signal);
+      now = start;
+      await store.github(async () => {
+        if (mode === "slow") now += 30000;
+        if (mode === "memory") await store.github(async () => new Response(null, { status: 403,
+          headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(start / 1000 + 600) } }), api);
+        if (mode === "disk") await promisify(execFile)("node", [...childArgs, dir, "long", String(start)]);
+        return short();
+      }, api);
+      const deadline = start + (mode === "slow" ? 150000 : 600000);
+      assert.equal(Number(memory.get("rest-reset")), deadline);
+      if (mode !== "memory") assert.equal(Number(await readFile(join(dir, "rest-reset"))), deadline);
+      now = start + 121000;
+      await assert.rejects(store.github(async () => assert.fail("early request"), api), RestBackoff);
+      now = deadline;
+      assert.equal((await store.github(async () => new Response(null), api)).status, 200);
+    }
+  } finally { Date.now = clock; }
+});
+
+test("a cooldown learned from another process stays bounded and survives disk loss", posix, async t => {
+  const dir = await directory(t);
+  const root = await proofDirectory(true, dir);
+  const signal = new AbortController().signal;
+  const first = new ProofStore(root, new Map(), signal);
+  const start = Date.now();
+  await first.github(async () => new Response(null, { status: 429, headers: { "retry-after": "99999" } }), api);
+  const path = join(dir, "rest-reset");
+  const until = Number(await readFile(path));
+  assert.ok(until >= start + 3600000 && until <= Date.now() + 3600000);
+  const next = new ProofStore(root, new Map(), signal);
+  await assert.rejects(next.github(async () => assert.fail("early request"), api), RestBackoff);
+  await rm(path);
+  await assert.rejects(next.github(async () => assert.fail("lost deadline"), api), RestBackoff);
+});
+
+test("a killed writer releases staging; active files and all eight legacy slots stay untouched", posix, async t => {
+  const dir = await directory(t);
+  for (let i = 0; i < 8; i++) await writeFile(join(dir, i + ".tmp"), "legacy", { mode: 0o600 });
+  const pending = join(dir, "pending.tmp");
+  const child = spawn("node", [...childArgs, dir, "hold", "1800000000000"], { stdio: "ignore" });
+  const exited = once(child, "exit");
+  const root = await proofDirectory(true, dir);
+  try {
+    for (let i = 0; i < 500 && !await lstat(join(dir, "ready")).catch(() => false); i++) await delay(20);
+    const active = await readFile(pending, "utf8");
+    assert.equal(Number(active), 1800000600000);
+    const store = new ProofStore(root, new Map(), new AbortController().signal);
+    await store.github(async () => short(), api);
+    assert.equal(await readFile(pending, "utf8"), active);
+    assert.ok(!(await readdir(dir)).includes("rest-reset"));
+  } finally {
+    child.kill("SIGKILL");
+    await exited;
+  }
+  assert.equal((await run(dir, "cold")).rest, 8);
+  assert.deepEqual(await run(dir, "warm"), warm);
+  const store = new ProofStore(root, new Map(), new AbortController().signal);
+  await store.github(async () => short(), api);
+  assert.ok(Number(await readFile(join(dir, "rest-reset"))) > Date.now());
+  assert.deepEqual(await run(dir, "warm"), warm);
+  assert.ok(!(await readdir(dir)).includes("pending.tmp"));
+  for (let i = 0; i < 8; i++) assert.equal(await readFile(join(dir, i + ".tmp"), "utf8"), "legacy");
+});
+
+test("unsafe writer and staging paths disable publication without following links", posix, async t => {
+  for (const name of ["writer.lock", "writer.lock-journal", "writer.lock-wal", "writer.lock-shm", "pending.tmp"]) {
+    const dir = await directory(t);
+    const target = join(dir, "target");
+    await writeFile(target, "", { mode: 0o600 });
+    await symlink(target, join(dir, name));
+    const store = new ProofStore(await proofDirectory(true, dir), new Map(), new AbortController().signal);
+    await store.github(async () => short(), api);
+    assert.ok((await lstat(join(dir, name))).isSymbolicLink());
+    assert.ok(!(await readdir(dir)).includes("rest-reset"));
+  }
+});
+
+test("without SQLite a process keeps proofs off disk", {
+  ...posix, skip: posix.skip || (!process.versions.bun && !process.allowedNodeEnvironmentFlags.has("--no-experimental-sqlite")),
+}, async t => {
+  const dir = await directory(t);
+  const { stdout } = await promisify(execFile)("node", ["--no-experimental-sqlite", "--import", "tsx",
+    "tests/fixtures/tinfoil-v3-cache.ts", dir, "cold"]);
+  assert.deepEqual(JSON.parse(stdout).results, ["ok"]);
+  assert.deepEqual(await readdir(dir), []);
 });
 
 test("concurrent v3 publishers leave only complete private proofs", posix, async t => {
