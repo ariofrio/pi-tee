@@ -19,6 +19,8 @@ TDX quotes with an embedded PCK chain use the [shared Intel collateral cache](ht
 
 These protections cover this provider's dispatches. Local code and other Pi providers/tools can transmit conversation plaintext. [Security boundary](https://github.com/ariofrio/pi-tee/blob/main/SECURITY.md), [runtime/response limits](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/support-limits.md), [qualification evidence](https://github.com/ariofrio/pi-tee/blob/main/docs/evidence/README.md).
 
+Run `npm run check:chutes-peer` from the checkout to check request and stream interoperability against the [hash-pinned browser client](https://github.com/ariofrio/pi-tee/blob/main/docs/procedures/README.md). This does not contact a serving instance.
+
 Library API: `createChutesProvider()` from `pi-chutes`; `dist/extension.js` is the Pi entry point. Fresh tarballs may resolve different SDK dependencies and require separate qualification.
 
 Written by Codex.

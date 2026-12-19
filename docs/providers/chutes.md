@@ -20,7 +20,7 @@ The complete guarded Chat Completions JSON body is gzip-compressed and encrypted
 
 Each frame is authenticated on its own, not as part of a sequence. The relay can therefore drop or reorder whole sealed frames without detection, as long as the sealed `[DONE]` still arrives. Only a missing terminal marker is detected as an incomplete stream. [Transport](../../packages/chutes/src/transport.ts), [encryption](../../packages/chutes/src/crypto.ts), [official protocol](https://github.com/chutesai/e2ee-proxy/tree/e213a090cb82be3b4556ce0f2fbd912406001477).
 
-Chutes' licensed E2EE clients are written in Python and Lua, and its browser test client (Rust compiled to WebAssembly) carries no license, so pi-tee implements the protocol with Noble primitives. [`npm run check:chutes-peer`](../../scripts/check-chutes-peer.ts) holds it to that browser client, [chutesai/e2ee-test](https://github.com/chutesai/e2ee-test/tree/0e3543180543c0c22637efb47a243d169ff0ab24), fetched by commit and SHA-256: both clients' requests open to the same payload, and each decrypts streams sealed to the other's response key.
+Chutes' licensed E2EE clients are written in Python and Lua, and its browser test client (Rust compiled to WebAssembly) carries no license, so pi-tee implements the protocol with Noble primitives. [`npm run check:chutes-peer`](../../scripts/check-chutes-peer.ts) holds it to the [pinned browser client](../procedures/README.md): both clients' requests open to the same payload, and each decrypts streams sealed to the other's response key.
 
 The ordinary, hostname-verified WebPKI endpoints see these fields:
 
