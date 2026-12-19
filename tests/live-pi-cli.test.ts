@@ -32,7 +32,14 @@ function run(route: "direct" | "gateway", mode: string, stage: Stage | "full", s
     assert.equal(receipts.length, stage === "full" && mode === "ok" ? 4 : 1, label);
     assert.equal(receipts.every(r => r.verified), mode === "ok", label);
     if (mode === "drift" || mode === "fallback") assert.equal(receipts[0].dispatches[0]?.modelMatch, false, label);
-    if (!["ok", "stale", "misnumbered"].includes(mode)) assert.equal(receipts[0].dispatches.at(-1)?.blocked, true, label);
+    if (mode.startsWith("http-")) {
+      const [dispatch] = receipts[0].dispatches;
+      assert.equal(dispatch.pick, sends ? "verified" : "none");
+      assert.equal(dispatch.upstream, "4xx");
+      assert.equal(dispatch.upstreamHttp, Number(mode.slice(5)));
+      assert.equal(dispatch.wire, "unobserved");
+      assert.equal(dispatch.blocked, false);
+    } else if (!["ok", "stale", "misnumbered"].includes(mode)) assert.equal(receipts[0].dispatches.at(-1)?.blocked, true, label);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -45,6 +52,11 @@ test("offline Pi CLI blocks unapproved invocations before transport and rejects 
   for (const mode of ["multiple", "failed", "wrong"]) run("direct", mode, "tools", 1);
   for (const mode of ["drift", "fallback"]) run("gateway", mode, "completion", 0);
   for (const mode of ["stale", "misnumbered"]) run("direct", mode, "tools", 2);
+});
+
+test("offline Pi CLI preserves failed HTTP diagnostics without retrying or advancing the suite", () => {
+  run("direct", "http-429", "full", 0);
+  run("gateway", "http-412", "full", 1);
 });
 
 test("offline Pi CLI permits the full suite and individual stages on both route pins", () => {

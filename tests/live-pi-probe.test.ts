@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeContext, type Model } from "@earendil-works/pi-ai/compat";
-import { createTeeProvider, TeeError, type RouteSecurity } from "pi-tee-core";
+import { createTeeProvider, TeeError, upstreamFailure, type ProviderReport, type RouteSecurity } from "pi-tee-core";
 import { observeTinfoil, summarizeProbe, toolFollowUp, type Stage } from "../scripts/live-pi-probe.js";
 import { qualificationGeneration, selectedStage } from "../scripts/live-pi-routes.js";
 
@@ -24,11 +24,15 @@ async function nativeFixture(modes: string[], onSend: () => void) {
     parseCatalog: () => [model], catalogFetch: async () => Response.json({}),
     routes: [{ id: security.route, potential: security, openSession: async () => {
       const mode = modes[index++];
+      if (mode === "quota") throw upstreamFailure("TEE_ATTESTATION_REJECTED", 429, "evidence");
       if (mode === "reject") throw new TeeError("TEE_ATTESTATION_REJECTED", sentinel);
       return { security, transport: { fetch: async () => {
         onSend();
         if (mode === "network") throw Error(sentinel);
-        if (mode === "refused") return new Response(sentinel, { status: 403 });
+        if (mode === "rejected" || mode === "server") throw upstreamFailure("TEE_RESPONSE_REJECTED", mode === "rejected" ? 412 : 599);
+        if (mode === "refused" || mode === "auth") return new Response(sentinel, {
+          status: mode === "auth" ? 401 : 403, headers: { "x-private": sentinel },
+        });
         const tool = index < modes.length;
         const delta = tool ? { tool_calls: [{ index: 0, id: sentinel, type: "function", function: { name: "synthetic_echo", arguments: JSON.stringify({ value: "pi-tee-π" }) } }] }
           : { content: sentinel };
@@ -42,13 +46,15 @@ async function nativeFixture(modes: string[], onSend: () => void) {
   return integration;
 }
 
-async function exercise(...modes: string[]) {
+const exercise = (...modes: string[]) => exerciseWithReport(report => report, ...modes);
+async function exerciseWithReport(project: (report: ProviderReport) => ProviderReport, ...modes: string[]) {
   let sends = 0;
   const events: Event[] = [], metadata: Event[] = [];
   const integration = await nativeFixture(modes, () => sends++);
   const probe = observeTinfoil(modes.includes("stale") ? { provider: integration.provider, getReport: () => ({
     ...integration.getReport(), routeDecisions: [{ route: security.route, security, accepted: true, picked: true, reason: sentinel, trusts: [], gaps: [] }],
-  }) } : integration, record => metadata.push(record), { provider: model.provider, model: model.id, stage: modes.length > 1 ? "tools" : "completion" });
+  }) } : { provider: integration.provider, getReport: () => project(integration.getReport()) },
+    record => metadata.push(record), { provider: model.provider, model: model.id, stage: modes.length > 1 ? "tools" : "completion" });
   for (const [index, mode] of modes.entries()) {
     const controller = new AbortController();
     const message = await probe.provider.streamSimple(model, context, { apiKey: "synthetic", signal: controller.signal,
@@ -87,6 +93,71 @@ test("native provider observation distinguishes picks, hooks and responses witho
     assert.equal(receipt.verified, mode === "cancel" || mode === "success", mode);
     assert.equal(JSON.stringify(receipt).includes(sentinel), false);
   }
+});
+
+test("only a current, single upstream HTTP error survives projection; failures are terminal", async () => {
+  for (const [mode, status] of [["auth", 401], ["refused", 403], ["rejected", 412], ["quota", 429], ["server", 599]] as const) {
+    const { sends, metadata, events } = await exercise(mode);
+    const receipt = summary(metadata, events);
+    assert.equal(sends, Number(mode !== "quota"));
+    assert.equal(receipt.verified, false);
+    assert.equal(receipt.dispatches[0]?.pick, mode === "quota" ? "none" : "verified");
+    assert.equal(receipt.dispatches[0]?.upstream, status === 599 ? "5xx" : "4xx");
+    assert.equal(metadata.at(-1)?.upstreamHttp, status);
+    assert.equal(receipt.dispatches[0]?.upstreamHttp, status);
+    assert.equal(JSON.stringify(receipt).includes(sentinel), false);
+  }
+  const follow = await exercise("success", "rejected");
+  assert.equal(follow.sends, 2);
+  assert.deepEqual(summary(follow.metadata, follow.events, {}, "tools").dispatches.map(d => d.upstreamHttp), ["unknown", 412]);
+});
+
+test("stale, ambiguous or malformed causes cannot supply a numeric status", async () => {
+  const cause = { status: 403, class: "request refused" } as const;
+  const malformed = [[], [cause, cause], { 0: cause, length: 1 }, [null], [{}], [{ class: sentinel, status: 403 }],
+    [{ class: "connection failed", status: 403 }], ...[399, 600, 412.5, Infinity, NaN, -1, 91234567, "401", sentinel,
+      { status: 403 }].map(status => [{ ...cause, status }])];
+  for (const upstream of malformed) {
+    const run = await exerciseWithReport(r => r.lastRequest === "failed" ? { ...r, upstream: upstream as ProviderReport["upstream"] } : r, "refused");
+    assert.equal(run.metadata.at(-1)?.upstreamHttp, "unknown");
+    assert.equal(summary(run.metadata, run.events).dispatches[0]?.upstreamHttp, "unknown");
+    assert.equal(JSON.stringify(run.metadata).includes("91234567"), false);
+  }
+  for (const [mode, project] of [
+    ["refused", r => ({ ...r, upstream: [cause] })],
+    ["refused", r => ({ ...r, reason: "TEE_POLICY_ROUTE_REJECTED" })],
+    ["refused", r => ({ ...r, lastRequest: "sdk-accepted" })],
+    ["refused", r => ({ ...r, provider: sentinel })],
+    ["success", r => r.routeDecisions ? { ...r, upstream: [cause] } : r],
+  ] as [string, (r: ProviderReport) => ProviderReport][]) {
+    const run = await exerciseWithReport(project, mode);
+    assert.equal(run.metadata.at(-1)?.upstreamHttp, "unknown");
+    assert.equal(summary(run.metadata, run.events).dispatches[0]?.upstreamHttp, "unknown");
+  }
+});
+
+test("private metadata cannot substitute a different status class, dispatch, terminal or success", async () => {
+  const { metadata, events } = await exercise("refused");
+  const end = metadata.at(-1)!;
+  const forged = (change: Event) => [...metadata.slice(0, -1), { ...end, ...change }];
+  for (const records of [[...metadata, end], [...metadata].reverse(), forged({ upstream: "5xx" }),
+    [metadata[0]!, { ...end, dispatch: 2 }, ...metadata.slice(1)],
+    forged({ dispatch: 2 }), forged({ terminal: "TEE_POLICY_ROUTE_REJECTED" }), forged({ pick: "none" }),
+    ...[200, 399, 500, 600, 429.5, Infinity, NaN, "403", sentinel, 91234567, [401]].map(upstreamHttp => forged({ upstreamHttp }))]) {
+    const receipt = summary(records, events);
+    assert.equal(receipt.verified, false);
+    assert.ok(receipt.dispatches.every(d => d.upstreamHttp === "unknown"));
+    assert.equal(/TEE_SECRET_SENTINEL|91234567/.test(JSON.stringify(receipt)), false);
+  }
+  assert.equal(summary(metadata, events, { truncated: true }).dispatches[0]?.upstreamHttp, "unknown");
+  assert.equal(summary(metadata, [...events, { type: "tool_execution_end" }]).dispatches[0]?.upstreamHttp, "unknown");
+  const tools = await exercise("success", "rejected");
+  const stale = tools.metadata.map(m => m.dispatch === 1 && m.phase === "end" ? { ...m, terminal: "stop" } : m);
+  assert.equal(summary(stale, tools.events, {}, "tools").dispatches[1]?.upstreamHttp, "unknown");
+  const ok = await exercise("success");
+  const spoof = summary(ok.metadata.map(m => m.phase === "end" ? { ...m, upstream: "4xx", upstreamHttp: 401 } : m), ok.events);
+  assert.equal(spoof.verified, true);
+  assert.equal(spoof.dispatches[0]?.upstreamHttp, "unknown");
 });
 
 test("unreset reports and error text imitating a successful terminal cannot certify a dispatch", async () => {

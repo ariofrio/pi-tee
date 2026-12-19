@@ -1,5 +1,5 @@
 import type { Provider } from "@earendil-works/pi-ai/compat";
-import type { ProviderReport } from "pi-tee-core";
+import type { ProviderReport, UpstreamCause } from "pi-tee-core";
 import { matchesTinfoilDispatch, type Stage } from "./live-pi-routes.js";
 export type { Stage };
 
@@ -22,6 +22,18 @@ const errors = ["TEE_POLICY_ROUTE_REJECTED", "TEE_REQUEST_FAILED",
   "TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE", "TEE_TLS_KEY_REJECTED", "TEE_API_KEY_REQUIRED", "TEE_BODY_TOO_LARGE"];
 const allowed = (list: string[], value: unknown) => list.find(item => item === value) ?? "unknown";
 const statusClass = (status?: number) => status && Number.isInteger(status) ? allowed(statuses, Math.floor(status / 100) + "xx") : "unknown";
+const httpError = (value: unknown): value is number =>
+  typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599;
+
+function causeStatus(cause?: UpstreamCause) {
+  const status = cause?.status;
+  if (!cause || typeof cause !== "object" || Array.isArray(cause) || !httpError(status) ||
+      !Object.hasOwn(cause, "status") || !Object.hasOwn(cause, "class")) return "unknown";
+  const consistent = status === 429 ? cause.class === "rate-limited" : status >= 500 ? cause.class === "upstream unavailable"
+    : cause.class === "evidence unavailable" || cause.class === "request refused";
+  return consistent ? status : "unknown";
+}
+
 function terminal(message: Event) {
   return message.stopReason === "error" ? allowed(errors, message.errorMessage) : allowed(stops, message.stopReason);
 }
@@ -68,8 +80,8 @@ export function observeTinfoil(integration: { provider: Provider<"openai-complet
     }
     active = true;
     let reset = false;
-    function snapshot() {
-      const decisions = reset && !ambiguous ? integration.getReport().routeDecisions : undefined;
+    function snapshot(report?: ProviderReport) {
+      const decisions = reset && !ambiguous ? (report ?? integration.getReport()).routeDecisions : undefined;
       if (decisions?.length !== 1) return { pick: "unknown" };
       const d = decisions[0]!;
       if (d.picked === false) return { pick: "none" };
@@ -93,7 +105,9 @@ export function observeTinfoil(integration: { provider: Provider<"openai-complet
         finally { responseHook = undefined; }
       },
     });
-    reset = integration.getReport().routeDecisions === undefined;
+    const initial = integration.getReport();
+    reset = initial.routeDecisions === undefined;
+    const clear = initial.upstream === undefined;
     void stream.result().then(message => {
       if (dispatch === 1 && pin.stage === "tools" && message.stopReason === "toolUse") {
         const calls = message.content.filter(part => part.type === "toolCall");
@@ -101,9 +115,17 @@ export function observeTinfoil(integration: { provider: Provider<"openai-complet
         if (calls.length === 1 && call?.name === "synthetic_echo" && typeof call.id === "string" && call.id && expectedArgs(call.arguments))
           tool = { id: call.id, phase: "requested" };
       }
-      const causes = reset && !ambiguous ? integration.getReport().upstream : undefined;
-      emit({ dispatch, phase: "end", ...snapshot(), terminal: terminal(message),
-        upstream: statusClass(causes?.length === 1 ? causes[0]?.status : undefined) });
+      const report = reset && !ambiguous ? integration.getReport() : undefined;
+      const causes = report?.upstream;
+      const cause = Array.isArray(causes) && causes.length === 1 ? causes[0] : undefined;
+      const decision = snapshot(report);
+      const result = terminal(message);
+      // Entry clears decisions, but an old cause can survive until the terminal.
+      const currentFailure = clear && report?.provider === pin.provider &&
+        (report.lastRequest === "failed" || report.lastRequest === "blocked") && report.reason === result &&
+        errors.includes(result) && (decision.pick === "none" || decision.pick === "picked");
+      emit({ dispatch, phase: "end", ...decision, terminal: result, upstream: statusClass(cause?.status),
+        upstreamHttp: currentFailure ? causeStatus(cause) : "unknown" });
       active = false;
     });
     return stream;
@@ -124,7 +146,10 @@ export function summarizeProbe(stage: Stage, route: "tinfoil-direct" | "tinfoil-
   const starts = count("start"), requests = count("request"), responses = count("response");
   const headers = metadata.filter(m => m.type === "live_response_headers");
   const size = Math.min(4, Math.max(assistants.length, starts, ...metadata.map(m => Number.isInteger(m.dispatch) && m.dispatch <= 4 ? m.dispatch : 0)));
-  let verified = !Object.values(flags).some(Boolean) && assistants.length === size && size === (stage === "tools" ? 2 : 1)
+  const clean = !Object.values(flags).some(Boolean);
+  const budget = stage === "tools" ? 2 : 1;
+  let priorComplete = true;
+  let verified = clean && assistants.length === size && size === budget
     && tools === Number(stage === "tools") && metadata.length === size * 5
     && [starts, requests, responses, headers.length, count("end")].every(n => n === size);
   const dispatches = Array.from({ length: size }, (_, i) => {
@@ -143,12 +168,25 @@ export function summarizeProbe(stage: Stage, route: "tinfoil-direct" | "tinfoil-
       return record?.dispatch === i + 1 && (phase === "headers"
         ? record.type === "live_response_headers" && record.ok === true : record.phase === phase);
     });
-    verified &&= modelMatch && ordered && pick === "verified" && response?.ok === true && response.status === "2xx" &&
+    const complete = modelMatch && ordered && pick === "verified" && response?.ok === true && response.status === "2xx" &&
       result === expected && end?.terminal === result;
+    verified &&= complete;
+    // A rejection can precede payload or response hooks. Only attribute a
+    // status to a complete, unambiguous failure trace, never a successful turn.
+    const failureTrace = pick === "none" ? parts.length === 2 :
+      pick === "verified" && (parts.length === 3 && parts[1]?.phase === "request" || parts.length === 5 && ordered);
+    const upstream = allowed(statuses, end?.upstream);
+    const status = end?.upstreamHttp;
+    const upstreamHttp = clean && priorComplete && modelMatch && failureTrace && i < budget &&
+      assistants.length === i + 1 && tools === i &&
+      metadata.length === 5 * i + parts.length && metadata[5 * i] === parts[0] && metadata.at(-1) === end &&
+      errors.includes(result) && end?.terminal === result && httpError(status) && statusClass(status) === upstream
+      ? status : "unknown";
+    priorComplete &&= complete;
     return { modelMatch, pick, blocked: parts[0]?.phase === "blocked",
       requests: parts.filter(m => m.phase === "request").length, responses: parts.filter(m => m.phase === "response").length,
       terminal: result, providerTerminal: allowed([...stops, ...errors], end?.terminal),
-      status: allowed(statuses, response?.status), upstream: allowed(statuses, end?.upstream), wire: "unobserved" };
+      status: allowed(statuses, response?.status), upstream, upstreamHttp, wire: "unobserved" };
   });
   return { stage, route, generation, assistants: assistants.length, tools, starts, requests, responses, headers: headers.length, ends: count("end"),
     timeout: !!flags.timeout, overflow: !!flags.overflow, truncated: !!flags.truncated, malformed: !!flags.malformed,

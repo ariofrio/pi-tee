@@ -3,7 +3,7 @@
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { Socket } from "node:net";
 import fs from "node:fs";
-import { createTeeProvider } from "pi-tee-core";
+import { createTeeProvider, upstreamFailure } from "pi-tee-core";
 
 const mode = process.env.PROBE_CASE;
 const offline = () => { throw Error("Network disabled"); };
@@ -41,6 +41,7 @@ export function createTinfoilProvider({ route, requiredGeneration, policy }) {
   async function fetch(_input, init) {
     fs.appendFileSync(process.env.PROBE_COUNTER, "1");
     if (new Headers(init.headers).get("authorization") !== "Bearer synthetic-offline") throw Error("Wrong test store");
+    if (mode === "http-412") throw upstreamFailure("TEE_RESPONSE_REJECTED", 412);
     const request = JSON.parse(init.body);
     const first = ++sends === 1;
     const tool = first ? mode === "unsolicited" || !!request.tools?.length : mode === "excess" && sends === 2;
@@ -57,5 +58,8 @@ export function createTinfoilProvider({ route, requiredGeneration, policy }) {
   }
   return createTeeProvider({ id: model.provider, name: "Synthetic", apiKeyEnv: "TINFOIL_API_KEY", baseUrl: model.baseUrl, policy,
     assumptions: [], catalogFetch: async () => Response.json({}), parseCatalog: () => [model], openSdkTransport: offline,
-    routes: [{ id: security.route, potential: security, openSession: async () => ({ security, transport: { fetch } }) }] });
+    routes: [{ id: security.route, potential: security, openSession: async () => {
+      if (mode === "http-429") throw upstreamFailure("TEE_ATTESTATION_REJECTED", 429, "evidence");
+      return { security, transport: { fetch } };
+    } }] });
 }
