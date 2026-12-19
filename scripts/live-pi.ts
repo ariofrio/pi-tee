@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { explicitRoute, qualificationGeneration, QUALIFICATION_POLICY, selectedStage, type Stage } from "./live-pi-routes.js";
-import { summarizeProbe } from "./live-pi-probe.js";
+import { summarizeProbe, toolFollowUp } from "./live-pi-probe.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -266,8 +266,7 @@ try {
   if (!only || only === "tools") {
     const tools = await runCli(model, 'Call synthetic_echo exactly once with value "pi-tee-π". After reading the tool result, reply with exactly PI_TEE_TOOL_OK.', { tool: true });
     accepted(tools.assistants);
-    check(tools.events.filter(e => e.type === "tool_execution_end" && e.toolName === "synthetic_echo" && !e.isError).length === 1, "unexpected tool execution count");
-    check(tools.assistants.some(m => m.content?.some((p: Event) => p.type === "text" && p.text.trim() === "PI_TEE_TOOL_OK")), "Tool result follow-up marker missing.");
+    check(toolFollowUp(tools.events), "missing successful tool execution or exact final reply");
     console.log(`PASS: ${provider} Pi CLI Unicode tool call, execution, and result follow-up.`);
   }
   const supportsReasoning = models.find(m => m.id === model)?.reasoning;

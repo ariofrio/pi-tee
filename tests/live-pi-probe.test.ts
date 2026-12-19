@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeContext, type Model } from "@earendil-works/pi-ai/compat";
 import { createTeeProvider, TeeError, type RouteSecurity } from "pi-tee-core";
-import { observeTinfoil, summarizeProbe, type Stage } from "../scripts/live-pi-probe.js";
+import { observeTinfoil, summarizeProbe, toolFollowUp, type Stage } from "../scripts/live-pi-probe.js";
 import { qualificationGeneration, selectedStage } from "../scripts/live-pi-routes.js";
 
 const sentinel = "TEE_SECRET_SENTINEL";
@@ -119,6 +119,38 @@ test("incomplete, malformed, duplicate and substituted metadata fail closed with
   const receipt = summary(hostile, [{ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: sentinel } }]);
   assert.equal(receipt.verified, false);
   assert.equal(JSON.stringify(receipt).includes(sentinel), false);
+});
+
+test("the actual two-turn probe checks generation, order, levels and disclosure on both routes", async () => {
+  const { events, metadata } = await exercise("success", "success");
+  for (const route of ["tinfoil-direct", "tinfoil-gateway"] as const) {
+    const reports = metadata.map(m => m.pick ? { ...m, route, gatewayDisclosed: route === "tinfoil-gateway" } : m);
+    const valid = (records: Event[], pin: "classic" | "v3" = "v3") => summarizeProbe("tools", route, pin, events, records, {}).verified;
+    assert.ok(valid(reports));
+    const classic = reports.map(m => ({ ...m, workerGeneration: "classic", observed: ["v3"] }));
+    assert.ok(valid(classic, "classic"));
+    assert.ok(!valid(classic) && !valid(reports, "classic"));
+    for (const dispatch of [1, 2]) {
+      for (const change of [{ workerGeneration: "classic" }, { workerGeneration: undefined }, { code: 3 }, { host: 2 }, { gpu: 2 },
+        { egress: 3 }, { route: "tinfoil-router" }, { gatewayDisclosed: route === "tinfoil-direct" }, { dispatch: 3 - dispatch }])
+        assert.equal(valid(reports.map(m => m.dispatch === dispatch && m.phase === "response" ? { ...m, ...change } : m)), false);
+    }
+  }
+});
+
+test("only a final reply after successful execution can satisfy the tool follow-up marker", () => {
+  const marker = "PI_TEE_TOOL_OK";
+  const assistant = (stopReason: string, ...texts: string[]) => ({ type: "message_end", message: { role: "assistant",
+    stopReason, content: texts.map(text => ({ type: "text", text })) } });
+  const first = assistant("toolUse", marker);
+  const execution = { type: "tool_execution_end", toolName: "synthetic_echo", isError: false };
+  const final = assistant("stop", marker);
+  assert.ok(toolFollowUp([assistant("toolUse"), execution, final]));
+  for (const wrong of [assistant("stop", "wrong"), assistant("stop"), assistant("stop", marker, "extra"), assistant("length", marker)])
+    assert.equal(toolFollowUp([first, execution, wrong]), false);
+  for (const bad of [[first, final, execution], [first, execution], [first, { ...execution, isError: true }, final],
+    [first, execution, execution, final], [first, { ...execution, toolName: sentinel }, final]])
+    assert.equal(toolFollowUp(bad), false);
 });
 
 test("continuation selects exactly one stage and retains the pin and policy", () => {

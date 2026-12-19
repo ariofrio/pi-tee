@@ -43,13 +43,3 @@ export function matchesTinfoilDispatch(route: "tinfoil-direct" | "tinfoil-gatewa
   return report.route === route && report.workerGeneration === generation && report.code === 1 && report.host === 1 &&
     report.gpu === 1 && report.egress === 2 && report.gatewayDisclosed === (route === "tinfoil-gateway");
 }
-
-export function verifyTinfoilDispatches(route: "tinfoil-direct" | "tinfoil-gateway", assistants: number, reports: Record<string, unknown>[],
-  generation: "v3" | "classic") {
-  assert.ok(generation === "v3" || generation === "classic", "Expected an explicit worker generation.");
-  assert.ok(assistants > 0 && reports.length === assistants, "Expected one Tinfoil route report per assistant dispatch.");
-  for (const [i, report] of reports.entries()) {
-    assert.ok(report.dispatch === i + 1 && matchesTinfoilDispatch(route, generation, report),
-      `Dispatch ${i + 1}: expected pinned route, generation, A1/H1/G1/X2 and matching credential boundary.`);
-  }
-}

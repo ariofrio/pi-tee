@@ -4,6 +4,17 @@ import { matchesTinfoilDispatch, type Stage } from "./live-pi-routes.js";
 export type { Stage };
 
 type Event = Record<string, any>;
+export function toolFollowUp(events: Event[]) {
+  const executions = events.filter(e => e.type === "tool_execution_end");
+  const completed = executions[0];
+  if (executions.length !== 1 || completed?.toolName !== "synthetic_echo" || completed.isError !== false) return false;
+  const last = events.findLastIndex(e => e.type === "message_end" && e.message?.role === "assistant");
+  if (last <= events.indexOf(completed)) return false;
+  const final = events[last]!.message;
+  const text = final.content?.filter((p: Event) => p.type === "text");
+  return final.stopReason === "stop" && text?.length === 1 && text[0].text === "PI_TEE_TOOL_OK";
+}
+
 const statuses = ["2xx", "3xx", "4xx", "5xx"];
 const stops = ["stop", "length", "toolUse", "aborted"];
 const errors = ["TEE_POLICY_ROUTE_REJECTED", "TEE_REQUEST_FAILED",

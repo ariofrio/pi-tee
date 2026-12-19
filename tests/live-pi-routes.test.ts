@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { explicitRoute, qualificationGeneration, verifyTinfoilDispatches } from "../scripts/live-pi-routes.js";
+import { explicitRoute, qualificationGeneration } from "../scripts/live-pi-routes.js";
 
 test("live route selection distinguishes production Tinfoil from auto, candidate and NEAR", () => {
   for (const route of ["direct", "gateway"]) {
@@ -37,25 +37,4 @@ test("only explicit production worker pins with the exact local policy can quali
   assert.throws(() => qualificationGeneration("nearai", ["--direct", "--v3"], env));
   assert.equal(qualificationGeneration("nearai", ["--direct"], {}), undefined);
   assert.equal(qualificationGeneration("tinfoil", ["--public-builds"], {}), undefined);
-});
-
-test("every assistant dispatch needs exactly one matching strong Tinfoil route, including tool follow-up and abort", () => {
-  for (const route of ["tinfoil-direct", "tinfoil-gateway"] as const) {
-    const report = (dispatch: number) => ({ dispatch, route, workerGeneration: "v3", code: 1, host: 1, gpu: 1, egress: 2,
-      gatewayDisclosed: route === "tinfoil-gateway" });
-    const first = report(1), second = report(2);
-    verifyTinfoilDispatches(route, 1, [first], "v3");
-    verifyTinfoilDispatches(route, 2, [first, second], "v3");
-    const classic = { ...first, workerGeneration: "classic", observed: ["v3"] };
-    verifyTinfoilDispatches(route, 1, [classic], "classic");
-    assert.throws(() => verifyTinfoilDispatches(route, 1, [classic], "v3"));
-    assert.throws(() => verifyTinfoilDispatches(route, 1, [first], "classic"));
-    for (const bad of [[], [second], [first], [first, first], [second, first], [first, second, second]])
-      assert.throws(() => verifyTinfoilDispatches(route, 2, bad, "v3"));
-    for (const change of [{ route: "tinfoil-router" }, { code: 3 }, { host: 2 }, { gpu: 2 }, { egress: 3 },
-      { gatewayDisclosed: !first.gatewayDisclosed }, { dispatch: 0 }, { workerGeneration: "classic" }, { workerGeneration: undefined }]) {
-      assert.throws(() => verifyTinfoilDispatches(route, 2, [{ ...first, ...change }, second], "v3"));
-      assert.throws(() => verifyTinfoilDispatches(route, 2, [first, { ...second, ...change }], "v3"));
-    }
-  }
 });
