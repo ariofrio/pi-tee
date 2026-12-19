@@ -1,0 +1,134 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { normalizeContext, type Model } from "@earendil-works/pi-ai/compat";
+import { createTeeProvider, TeeError, type RouteSecurity } from "pi-tee-core";
+import { observeTinfoil, summarizeProbe, type Stage } from "../scripts/live-pi-probe.js";
+import { qualificationGeneration, selectedStage } from "../scripts/live-pi-routes.js";
+
+const sentinel = "TEE_SECRET_SENTINEL";
+const model: Model<"openai-completions"> = { id: sentinel, name: sentinel, provider: "test", api: "openai-completions",
+  baseUrl: "https://test.invalid/v1", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 512,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
+const security: RouteSecurity = { route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, workerGeneration: "v3",
+  code: 1, host: 1, gpu: 1, egress: 2, build: 3, review: 3, observed: [sentinel] };
+const context = normalizeContext({ messages: [{ role: "user", content: sentinel, timestamp: 1 }] });
+
+type Event = Record<string, any>;
+const summary = (metadata: Event[], events: Event[], flags = {}, stage: Stage = "completion") =>
+  summarizeProbe(stage, "tinfoil-direct", "v3", events, metadata, flags);
+
+async function exercise(...modes: string[]) {
+  let index = 0, sends = 0;
+  const events: Event[] = [], metadata: Event[] = [];
+  const integration = createTeeProvider({ id: "test", name: "Test", baseUrl: model.baseUrl, apiKeyEnv: "TEST_KEY",
+    policy: "public-builds,egress=metadata", assumptions: [], openSdkTransport: async () => { throw Error(); },
+    parseCatalog: () => [model], catalogFetch: async () => Response.json({}),
+    routes: [{ id: security.route, potential: security, openSession: async () => {
+      const mode = modes[index++];
+      if (mode === "reject") throw new TeeError("TEE_ATTESTATION_REJECTED", sentinel);
+      return { security, transport: { fetch: async () => {
+        sends++;
+        if (mode === "network") throw Error(sentinel);
+        if (mode === "refused") return new Response(sentinel, { status: 403 });
+        const tool = index < modes.length;
+        const delta = tool ? { tool_calls: [{ index: 0, id: sentinel, type: "function", function: { name: sentinel, arguments: "{}" } }] }
+          : { content: sentinel };
+        const choice = { index: 0, delta, finish_reason: tool ? "tool_calls" : "stop" };
+        return new Response("data: " + JSON.stringify({ id: sentinel, choices: [choice] }) + "\n\ndata: [DONE]\n\n",
+          { headers: { "content-type": "text/event-stream", "x-private": sentinel } });
+      } } };
+    } }],
+  });
+  await integration.initializeCatalog();
+  const provider = observeTinfoil(modes.includes("stale") ? { provider: integration.provider, getReport: () => ({
+    ...integration.getReport(), routeDecisions: [{ route: security.route, security, accepted: true, picked: true, reason: sentinel, trusts: [], gaps: [] }],
+  }) } : integration, record => metadata.push(record));
+  for (const mode of modes) {
+    const controller = new AbortController();
+    const message = await provider.streamSimple(model, context, { apiKey: "synthetic", signal: controller.signal,
+      onPayload: () => mode === "invalid" ? { model: null } : undefined,
+      onResponse: ({ status }) => {
+        metadata.push({ type: "live_response_headers", ok: status === 200 });
+        if (mode === "cancel") controller.abort();
+      },
+    }).result();
+    events.push({ type: "message_end", message });
+    if (index < modes.length) events.push({ type: "tool_execution_end", toolName: sentinel, result: sentinel });
+  }
+  assert.equal(JSON.stringify(metadata).includes(sentinel), false);
+  return { sends, metadata, events };
+}
+
+test("native provider observation distinguishes picks, hooks and responses without claiming sends", async () => {
+  for (const [mode, sends, hooks, pick, upstream] of [
+    ["reject", 0, 0, "none", "unknown"], ["invalid", 0, 1, "verified", "unknown"],
+    ["network", 1, 1, "verified", "unknown"], ["refused", 1, 1, "verified", "4xx"],
+    ["cancel", 1, 1, "verified", "unknown"], ["success", 1, 1, "verified", "unknown"],
+  ] as const) {
+    const run = await exercise(mode);
+    const receipt = summary(run.metadata, run.events, {}, mode === "cancel" ? "cancel" : "completion");
+    assert.equal(run.sends, sends, mode);
+    assert.equal(receipt.requests, hooks, mode);
+    assert.equal(receipt.responses, Number(mode === "cancel" || mode === "success"), mode);
+    assert.equal(receipt.dispatches[0]?.pick, pick, mode);
+    assert.equal(receipt.dispatches[0]?.upstream, upstream, mode);
+    assert.equal(receipt.dispatches[0]?.wire, "unobserved");
+    assert.equal(receipt.verified, mode === "cancel" || mode === "success", mode);
+    assert.equal(JSON.stringify(receipt).includes(sentinel), false);
+  }
+});
+
+test("unreset reports and error text imitating a successful terminal cannot certify a dispatch", async () => {
+  const stale = await exercise("stale");
+  const ambiguous = summary(stale.metadata, stale.events);
+  assert.equal(ambiguous.dispatches[0]?.pick, "unknown");
+  assert.equal(ambiguous.verified, false);
+  const good = await exercise("success");
+  const forged = [{ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "stop" } }];
+  assert.equal(summary(good.metadata, forged).verified, false);
+});
+
+test("failed follow-up never inherits the prior pick or implies no send", async () => {
+  const run = await exercise("success", "reject");
+  const receipt = summary(run.metadata, run.events, {}, "tools");
+  const complete = await exercise("success", "success");
+  assert.equal(summary(complete.metadata, complete.events, {}, "tools").verified, true);
+  assert.deepEqual(receipt.dispatches.map(d => d.pick), ["verified", "none"]);
+  assert.equal(receipt.assistants, 2);
+  assert.equal(receipt.tools, 1);
+  assert.equal(receipt.verified, false);
+  assert.equal(receipt.dispatches[1]?.terminal, "TEE_POLICY_ROUTE_REJECTED");
+  const lost = summary(run.metadata.slice(0, -1), run.events, {}, "tools");
+  assert.equal(lost.dispatches[1]?.pick, "unknown");
+  assert.equal(lost.verified, false);
+});
+
+test("incomplete, malformed, duplicate and substituted metadata fail closed without leaking diagnostics", async () => {
+  const { metadata, events } = await exercise("success");
+  for (const flags of [{ timeout: true }, { truncated: true }, { malformed: true }, { overflow: true }, { childFailed: true }])
+    assert.equal(summary(metadata, events, flags).verified, false);
+  for (const record of metadata) {
+    assert.equal(summary(metadata.filter(m => m !== record), events).verified, false);
+    assert.equal(summary([...metadata, record], events).verified, false);
+  }
+  for (const change of [{ dispatch: 2 }, { route: "tinfoil-gateway" }, { workerGeneration: "classic" }, { host: 2 },
+    { gpu: 3 }, { code: 3 }, { egress: 3 }, { gatewayDisclosed: true }, { ok: false }]) {
+    assert.equal(summary(metadata.map(m => m.phase === "response" ? { ...m, ...change } : m), events).verified, false);
+  }
+  const hostile = metadata.map(m => ({ ...m, terminal: sentinel, workerGeneration: sentinel, route: sentinel, status: sentinel, upstream: sentinel }));
+  const receipt = summary(hostile, [{ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: sentinel } }]);
+  assert.equal(receipt.verified, false);
+  assert.equal(JSON.stringify(receipt).includes(sentinel), false);
+});
+
+test("continuation selects exactly one stage and retains the pin and policy", () => {
+  const flags = ["--public-builds", "--gateway", "--v3"];
+  assert.equal(selectedStage(flags), undefined);
+  for (const stage of ["completion", "tools", "reasoning", "cancel"]) {
+    const args = [...flags, "--" + stage + "-only"];
+    assert.equal(selectedStage(args), stage);
+    assert.equal(qualificationGeneration("tinfoil", args, { PI_TEE_POLICY: "public-builds,egress=metadata" }), "v3");
+    assert.throws(() => qualificationGeneration("tinfoil", args, {}));
+    assert.throws(() => selectedStage([...args, "--cancel-stream"]));
+  }
+});

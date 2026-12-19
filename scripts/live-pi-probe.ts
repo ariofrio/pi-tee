@@ -1,0 +1,103 @@
+import type { Provider } from "@earendil-works/pi-ai/compat";
+import type { ProviderReport } from "pi-tee-core";
+import { matchesTinfoilDispatch, type Stage } from "./live-pi-routes.js";
+export type { Stage };
+
+type Event = Record<string, any>;
+const statuses = ["2xx", "3xx", "4xx", "5xx"];
+const stops = ["stop", "length", "toolUse", "aborted"];
+const errors = ["TEE_POLICY_ROUTE_REJECTED", "TEE_REQUEST_FAILED",
+  "TEE_REQUEST_REJECTED", "TEE_RESPONSE_REJECTED", "TEE_PUBLIC_SESSION_REJECTED", "TEE_MODEL_UNAVAILABLE",
+  "TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE", "TEE_TLS_KEY_REJECTED", "TEE_API_KEY_REQUIRED", "TEE_BODY_TOO_LARGE"];
+const allowed = (list: string[], value: unknown) => list.find(item => item === value) ?? "unknown";
+const statusClass = (status?: number) => status && Number.isInteger(status) ? allowed(statuses, Math.floor(status / 100) + "xx") : "unknown";
+function terminal(message: Event) {
+  return message.stopReason === "error" ? allowed(errors, message.errorMessage) : allowed(stops, message.stopReason);
+}
+
+// The pinned provider clears its previous decisions synchronously on entry.
+// A missing reset or overlapping invocation makes the shared report ambiguous.
+export function observeTinfoil(integration: { provider: Provider<"openai-completions">; getReport(): ProviderReport },
+  emit: (record: Event) => void) {
+  let serial = 0, active = false, ambiguous = false;
+  const wrap = (run: typeof integration.provider.streamSimple): typeof run => (model, context, options) => {
+    const dispatch = ++serial;
+    ambiguous ||= active;
+    active = true;
+    let reset = false;
+    function snapshot() {
+      const decisions = reset && !ambiguous ? integration.getReport().routeDecisions : undefined;
+      if (decisions?.length !== 1) return { pick: "unknown" };
+      const d = decisions[0]!;
+      if (d.picked === false) return { pick: "none" };
+      const s = d.security;
+      if (d.picked !== true || d.accepted !== true || s?.cpuVerified !== true || d.route !== s.route) return { pick: "mismatch" };
+      return { pick: "picked", route: allowed(["tinfoil-direct", "tinfoil-gateway"], s.route),
+        workerGeneration: allowed(["classic", "v3"], s.workerGeneration),
+        code: s.code === 1 ? 1 : 0, host: s.host === 1 ? 1 : 0, gpu: s.gpu === 1 ? 1 : 0, egress: s.egress === 2 ? 2 : 0,
+        gatewayDisclosed: s.observed.some(value => value.includes("unattested billing gateway")) };
+    }
+    emit({ dispatch, phase: "start" });
+    const stream = run(model, context, { ...options,
+      onPayload(payload, target) {
+        emit({ dispatch, phase: "request", ...snapshot() });
+        return options?.onPayload?.(payload, target);
+      },
+      onResponse(response, target) {
+        emit({ dispatch, phase: "response", ...snapshot(), status: statusClass(response.status), ok: response.status === 200 });
+        return options?.onResponse?.(response, target);
+      },
+    });
+    reset = integration.getReport().routeDecisions === undefined;
+    void stream.result().then(message => {
+      const causes = reset && !ambiguous ? integration.getReport().upstream : undefined;
+      emit({ dispatch, phase: "end", ...snapshot(), terminal: terminal(message),
+        upstream: statusClass(causes?.length === 1 ? causes[0]?.status : undefined) });
+      active = false;
+    });
+    return stream;
+  };
+  const { provider } = integration;
+  return { ...provider, stream: wrap(provider.stream), streamSimple: wrap(provider.streamSimple) };
+}
+
+type Flags = { timeout?: boolean; overflow?: boolean; truncated?: boolean; malformed?: boolean; childFailed?: boolean };
+
+// Re-project even the private metadata pipe. Neither assertions nor diagnostics
+// may serialize rejected records, terminal messages, provider fields or IDs.
+export function summarizeProbe(stage: Stage, route: "tinfoil-direct" | "tinfoil-gateway", generation: "v3" | "classic",
+  events: Event[], metadata: Event[], flags: Flags) {
+  const assistants = events.filter(e => e.type === "message_end" && e.message?.role === "assistant");
+  const tools = events.filter(e => e.type === "tool_execution_end").length;
+  const count = (phase: string) => metadata.filter(m => m.phase === phase).length;
+  const starts = count("start"), requests = count("request"), responses = count("response");
+  const headers = metadata.filter(m => m.type === "live_response_headers");
+  const size = Math.min(4, Math.max(assistants.length, starts, ...metadata.map(m => Number.isInteger(m.dispatch) && m.dispatch <= 4 ? m.dispatch : 0)));
+  let verified = !Object.values(flags).some(Boolean) && assistants.length === size && size === (stage === "tools" ? 2 : 1)
+    && tools === Number(stage === "tools") && metadata.length === size * 5
+    && [starts, requests, responses, headers.length, count("end")].every(n => n === size);
+  const dispatches = Array.from({ length: size }, (_, i) => {
+    const parts = metadata.filter(m => m.dispatch === i + 1);
+    const picks = parts.filter(m => ["request", "response", "end"].includes(m.phase));
+    const pick = parts[0]?.phase !== "start" || !picks.length || picks.some(m => m.pick === "unknown") ? "unknown"
+      : picks.every(m => m.pick === "none") ? "none"
+      : picks.every(m => m.pick === "picked" && matchesTinfoilDispatch(route, generation, m)) ? "verified" : "mismatch";
+    const response = parts.find(m => m.phase === "response");
+    const end = parts.find(m => m.phase === "end");
+    const result = terminal(assistants[i]?.message ?? {});
+    const expected = stage === "cancel" ? "aborted" : stage === "tools" && !i ? "toolUse" : "stop";
+    const ordered = ["start", "request", "response", "headers", "end"].every((phase, j) => {
+      const record = metadata[5 * i + j];
+      return phase === "headers" ? record?.type === "live_response_headers" && record.ok === true
+        : record?.dispatch === i + 1 && record.phase === phase;
+    });
+    verified &&= ordered && pick === "verified" && response?.ok === true && response.status === "2xx" &&
+      result === expected && end?.terminal === result;
+    return { pick, requests: parts.filter(m => m.phase === "request").length, responses: parts.filter(m => m.phase === "response").length,
+      terminal: result, providerTerminal: allowed([...stops, ...errors], end?.terminal),
+      status: allowed(statuses, response?.status), upstream: allowed(statuses, end?.upstream), wire: "unobserved" };
+  });
+  return { stage, route, generation, assistants: assistants.length, tools, starts, requests, responses, headers: headers.length, ends: count("end"),
+    timeout: !!flags.timeout, overflow: !!flags.overflow, truncated: !!flags.truncated, malformed: !!flags.malformed,
+    childFailed: !!flags.childFailed, dispatches, verified };
+}

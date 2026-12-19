@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { explicitRoute, qualificationGeneration, QUALIFICATION_POLICY, verifyTinfoilDispatches } from "./live-pi-routes.js";
+import { explicitRoute, qualificationGeneration, QUALIFICATION_POLICY, selectedStage, type Stage } from "./live-pi-routes.js";
+import { summarizeProbe } from "./live-pi-probe.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -24,7 +25,12 @@ const tinfoilRoute = pinned === "tinfoil-direct" || pinned === "tinfoil-gateway"
 assert.ok(!publicProduction || (provider === "tinfoil" && !publicCandidate), "Select the production Tinfoil public policy separately from candidate registration.");
 const testPolicy = generation ? QUALIFICATION_POLICY : process.env.PI_TEE_POLICY ?? (publicCandidate || publicProduction ? QUALIFICATION_POLICY : "trust-provider-and-host");
 const cancelStreaming = process.argv.includes("--cancel-stream");
-const cancelOnly = process.argv.includes("--cancel-only") || cancelStreaming;
+const only = selectedStage(process.argv.slice(3));
+let stage: Stage | "setup" = "setup";
+let failure = "setup or process failure";
+function check(ok: unknown, classification: string) {
+  if (!ok) { failure = classification; throw new Error(); }
+}
 assert.ok(provider === "nearai" || provider === "tinfoil" || provider === "chutes" || provider === "privatemode", "Pass nearai, tinfoil, chutes or privatemode, optionally followed by a model ID.");
 const keyName = provider === "nearai" ? "NEARAI_API_KEY" : provider === "chutes" ? "CHUTES_API_KEY" : provider === "privatemode" ? "PRIVATEMODE_API_KEY" : "TINFOIL_API_KEY";
 const key = process.env[keyName];
@@ -50,7 +56,6 @@ export default async function(pi) {
     const security = integration.getReport().routeDecisions?.find(route => route.picked)?.security;
     if (security) writeSync(3, JSON.stringify({type:"live_route_report",route:security.route,
       code:security.code,host:security.host,gpu:security.gpu,egress:security.egress,
-      hardware:security.observed.filter(value=>/^Intel (UpToDate|OutOfDate)$|^Authenticated SEV-SNP /.test(value)),
     }) + "\\n");
   });
 }
@@ -58,26 +63,12 @@ export default async function(pi) {
 if (tinfoilRoute) await writeFile(entry, `
 import { writeSync } from "node:fs";
 import { createTinfoilProvider } from ${JSON.stringify(resolve("packages/tinfoil/dist/index.js"))};
+import { observeTinfoil } from ${JSON.stringify(resolve("scripts/live-pi-probe.ts"))};
 export default async function(pi) {
   const integration = createTinfoilProvider({route:"${tinfoilRoute === "tinfoil-direct" ? "direct" : "gateway"}",
     requiredGeneration:"${generation}",policy:"${QUALIFICATION_POLICY}"});
   await integration.initializeCatalog();
-  pi.registerProvider(integration.provider);
-  // Sample the current dispatch before consuming its response, including RPC cancellation.
-  let dispatch = 0;
-  pi.on("before_provider_request", () => { dispatch++; });
-  pi.on("after_provider_response", event => {
-    const picked = integration.getReport().routeDecisions?.filter(route => route.picked);
-    const security = picked?.length === 1 && picked[0].accepted && picked[0].route === picked[0].security?.route && picked[0].security;
-    if (event.status !== 200 || !security?.cpuVerified) {
-      writeSync(3, JSON.stringify({type:"live_route_report",dispatch}) + "\\n");
-      return;
-    }
-    writeSync(3, JSON.stringify({type:"live_route_report",dispatch,route:security.route,workerGeneration:security.workerGeneration,
-      code:security.code,host:security.host,gpu:security.gpu,egress:security.egress,
-      gatewayDisclosed:security.observed.some(value=>value.includes("unattested billing gateway")),
-    }) + "\\n");
-  });
+  pi.registerProvider(observeTinfoil(integration, record => writeSync(3, JSON.stringify(record) + "\\n")));
 }
 `);
 if (publicCandidate) await writeFile(entry, `
@@ -112,7 +103,7 @@ export default function(pi) {
     };
   });
   pi.on("after_provider_response", async event => {
-    writeSync(3, JSON.stringify({type:"live_response_headers",status:event.status}) + "\\n");
+    writeSync(3, JSON.stringify({type:"live_response_headers",ok:event.status === 200}) + "\\n");
     // A test-only response-consumption barrier lets RPC abort reach a fast stream.
     if (process.env.PI_TEE_LIVE_CANCEL === "1") await new Promise(resolve => setTimeout(resolve, 1000));
   });
@@ -130,6 +121,8 @@ export default function(pi) {
 type Event = Record<string, any>;
 
 async function runCli(model: string, prompt: string, options: { tool?: boolean; thinking?: string; cancel?: boolean } = {}) {
+  const current: Stage = options.cancel ? "cancel" : options.tool ? "tools" : options.thinking ? "reasoning" : "completion";
+  stage = current;
   const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: agentDir, [policyName]: testPolicy, PI_NEARAI_MODEL_VISIBILITY: "tee", PI_TEE_LIVE_THINKING: options.thinking && options.thinking !== "off" ? "1" : "0", PI_TEE_LIVE_CANCEL: options.cancel && !cancelStreaming ? "1" : "0" };
   delete env.NEARAI_API_KEY;
   delete env.TINFOIL_API_KEY;
@@ -149,11 +142,12 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   const events: Event[] = [];
   let pending = "";
   let bytes = 0;
-  let timedOut = false;
+  let timedOut = false, overflow = false, malformed = false, metadataBytes = 0;
+  child.stdin.on("error", () => { malformed = true; });
   let abortSent = false;
   let headersSeen = false;
   let streamSeen = false;
-  const tinfoilReports: Event[] = [];
+  const records: Event[] = [];
   const nearReports: Event[] = [];
   let forceTimer: ReturnType<typeof setTimeout> | undefined;
   const terminate = () => {
@@ -169,7 +163,7 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
     bytes += Buffer.byteLength(chunk);
-    if (bytes > 4 * 1024 * 1024) { timedOut = true; terminate(); return; }
+    if (bytes > 4 * 1024 * 1024) { overflow = true; terminate(); return; }
     pending += chunk;
     let newline: number;
     while ((newline = pending.indexOf("\n")) !== -1) {
@@ -191,18 +185,18 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   const metadataPipe = child.stdio[3] as import("node:stream").Readable;
   metadataPipe.setEncoding("utf8");
   metadataPipe.on("data", (chunk: string) => {
+    metadataBytes += Buffer.byteLength(chunk);
+    if (metadataBytes > 16384) { overflow = true; terminate(); return; }
     metadata += chunk;
-    if (metadata.length > 4096) { timedOut = true; terminate(); return; }
     let newline: number;
     while ((newline = metadata.indexOf("\n")) !== -1) {
       const line = metadata.slice(0, newline); metadata = metadata.slice(newline + 1);
       let event: Event;
-      try { event = JSON.parse(line); } catch { continue; }
-      if (event.type === "live_route_report") {
-        if (nearRoute) nearReports.push(event);
-        if (tinfoilRoute) tinfoilReports.push(event);
-      }
-      if (event.type === "live_response_headers" && event.status === 200) {
+      try { event = JSON.parse(line); } catch { malformed = true; continue; }
+      if (!event || typeof event !== "object" || Array.isArray(event)) { malformed = true; continue; }
+      if (nearRoute && event.type === "live_route_report") nearReports.push(event);
+      if (tinfoilRoute) records.push(event);
+      if (event.type === "live_response_headers" && event.ok === true) {
         headersSeen = true;
         if (options.cancel && !cancelStreaming) abort();
       }
@@ -213,22 +207,24 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
   if (options.cancel) child.stdin.write(JSON.stringify({ type: "prompt", id: "prompt", message: prompt }) + "\n");
   else child.stdin.end();
   let exitCode: number | null;
-  try { exitCode = await new Promise<number | null>((resolve, reject) => { child.once("close", resolve); child.once("error", reject); }); }
+  try { exitCode = await new Promise<number | null>(resolve => { child.once("close", resolve); child.once("error", () => resolve(null)); }); }
   finally { clearTimeout(deadline); if (forceTimer) clearTimeout(forceTimer); }
-  assert.ok(!timedOut, "Pi live test timed out or exceeded its output cap.");
-  assert.equal(exitCode, 0, "Pi CLI did not exit cleanly.");
   const assistants = events.filter(e => e.type === "message_end" && e.message?.role === "assistant").map(e => e.message);
-  assert.ok(assistants.length > 0, "Pi produced no completed assistant message.");
+  const truncated = metadata.length !== 0;
   if (tinfoilRoute) {
-    assert.equal(metadata, "", "Truncated Tinfoil dispatch metadata.");
-    verifyTinfoilDispatches(tinfoilRoute, assistants.length, tinfoilReports, generation!);
+    const receipt = summarizeProbe(current, tinfoilRoute, generation!, events, records,
+      { timeout: timedOut, overflow, truncated, malformed, childFailed: exitCode !== 0 });
+    console.log("OBSERVED: " + JSON.stringify(receipt));
+    check(receipt.verified, "incomplete or rejected dispatch evidence");
     console.log(`PASS: ${tinfoilRoute} ${generation} A1/H1/G1/X2 on ${assistants.length} assistant dispatch(es).`);
   }
+  check(!timedOut && !overflow && !truncated && !malformed && exitCode === 0, "child process or metadata failure");
+  check(assistants.length > 0, "no completed assistant");
   if (nearRoute) {
     assert.equal(nearReports.length, assistants.length, "Missing NEAR route report.");
     for (const report of nearReports) {
       assert.ok(report.route === nearRoute && report.code === 3 && [1, 2].includes(report.host) && report.gpu === 3 && report.egress === 3, `Expected ${nearRoute} A3/H1-or-H2/G3/X3.`);
-      console.log(`PASS: ${nearRoute} A3 H${report.host} G3 X3; ${report.hardware.map((line: string) => line.replace(/\.$/, "")).join(", ")}.`);
+      console.log(`PASS: ${nearRoute} A3 H${report.host} G3 X3.`);
     }
   }
   return { events, assistants, headersSeen, streamSeen };
@@ -236,8 +232,8 @@ async function runCli(model: string, prompt: string, options: { tool?: boolean; 
 
 function accepted(assistants: Event[]) {
   const rejected = assistants.find(m => m.stopReason === "error" || m.stopReason === "aborted");
-  assert.ok(!rejected, `Pi rejected live inference: ${/^TEE_[A-Z_]+$/.test(rejected?.errorMessage ?? "") ? rejected!.errorMessage : "unspecified terminal error"}`);
-  assert.ok(assistants.some(m => m.usage?.totalTokens > 0), "No positive usage was returned.");
+  check(!rejected, "inference rejected");
+  check(assistants.some(m => m.usage?.totalTokens > 0), "missing positive usage");
 }
 
 const oldPolicy = process.env[policyName];
@@ -259,41 +255,45 @@ try {
   const requestedModel = process.argv[3]?.startsWith("--") ? undefined : process.argv[3];
   const model = requestedModel ?? models.find(m => m.id === (provider === "nearai" ? "Qwen/Qwen3.6-35B-A3B-FP8" : "gpt-oss-120b"))?.id ?? models[0]?.id;
   assert.ok(model && models.some(m => m.id === model), "Chosen model is absent from the selected policy catalog.");
-  console.log(`PASS: ${provider} ${direct ? "compiled direct adapter" : gateway ? "compiled gateway adapter" : publicCandidate ? "compiled public-build candidate" : "compiled extension"}, native secret login, and catalog (${model}).`);
+  console.log(`${only ? "PARTIAL" : "FULL RUN"}: ${provider} native login and catalog; ${only ?? "all applicable stages"}.`);
 
-  if (!cancelOnly) {
+  if (!only || only === "completion") {
     const basic = await runCli(model, "Reply with exactly PI_TEE_OK.");
     accepted(basic.assistants);
-    assert.ok(basic.assistants.some(m => m.content?.some((p: Event) => p.type === "text" && p.text.trim() === "PI_TEE_OK")), "Synthetic completion marker missing.");
+    check(basic.assistants.some(m => m.content?.some((p: Event) => p.type === "text" && p.text.trim() === "PI_TEE_OK")), "Synthetic completion marker missing.");
     console.log(`PASS: ${provider} Pi CLI completion, usage, and stored-key precedence.`);
-
+  }
+  if (!only || only === "tools") {
     const tools = await runCli(model, 'Call synthetic_echo exactly once with value "pi-tee-π". After reading the tool result, reply with exactly PI_TEE_TOOL_OK.', { tool: true });
     accepted(tools.assistants);
-    assert.equal(tools.events.filter(e => e.type === "tool_execution_end" && e.toolName === "synthetic_echo" && !e.isError).length, 1, "Expected one successful synthetic tool execution.");
-    assert.ok(tools.assistants.some(m => m.content?.some((p: Event) => p.type === "text" && p.text.trim() === "PI_TEE_TOOL_OK")), "Tool result follow-up marker missing.");
+    check(tools.events.filter(e => e.type === "tool_execution_end" && e.toolName === "synthetic_echo" && !e.isError).length === 1, "unexpected tool execution count");
+    check(tools.assistants.some(m => m.content?.some((p: Event) => p.type === "text" && p.text.trim() === "PI_TEE_TOOL_OK")), "Tool result follow-up marker missing.");
     console.log(`PASS: ${provider} Pi CLI Unicode tool call, execution, and result follow-up.`);
-
-    if (models.find(m => m.id === model)?.reasoning) {
-      // Effort-only models such as GLM-5.3 may skip thinking at low effort.
-      const reasoning = await runCli(model, "What is 17 times 19? Reason briefly, then reply with exactly 323.", { thinking: "medium" });
-      accepted(reasoning.assistants);
-      assert.ok(reasoning.assistants.some(m => m.content?.some((p: Event) => p.type === "thinking" && p.thinking.trim())), "No reasoning content was observed.");
-      assert.ok(reasoning.assistants.some(m => m.content?.some((p: Event) => p.type === "text" && p.text.includes("323"))), "Expected arithmetic answer missing.");
-      console.log(`PASS: ${provider} Pi CLI reasoning and final text.`);
-    }
+  }
+  const supportsReasoning = models.find(m => m.id === model)?.reasoning;
+  check(only !== "reasoning" || supportsReasoning, "reasoning not advertised");
+  if ((!only || only === "reasoning") && supportsReasoning) {
+    // Effort-only models such as GLM-5.3 may skip thinking at low effort.
+    const reasoning = await runCli(model, "What is 17 times 19? Reason briefly, then reply with exactly 323.", { thinking: "medium" });
+    accepted(reasoning.assistants);
+    check(reasoning.assistants.some(m => m.content?.some((p: Event) => p.type === "thinking" && p.thinking.trim())), "missing reasoning content");
+    check(reasoning.assistants.some(m => m.content?.some((p: Event) => p.type === "text" && p.text.includes("323"))), "missing arithmetic answer");
+    console.log(`PASS: ${provider} Pi CLI reasoning and final text.`);
   }
 
-  const cancelled = await runCli(model, "Count slowly from one to one thousand, one number per line. Do not use tools.", { cancel: true });
-  const failure = cancelled.assistants.find(m => m.stopReason === "error");
-  assert.ok(!failure, `Cancellation request failed before abort: ${/^TEE_[A-Z_]+$/.test(failure?.errorMessage ?? "") ? failure!.errorMessage : "unspecified terminal error"}`);
-  assert.equal(cancelled.headersSeen, true, "Cancellation response instrumentation was not observed.");
-  if (cancelStreaming) assert.equal(cancelled.streamSeen, true, "Cancellation did not exercise a streaming text delta.");
-  assert.equal(cancelled.assistants.at(-1)?.stopReason, "aborted", "RPC cancellation did not abort the request.");
-  assert.ok(cancelled.events.some(e => e.type === "response" && e.id === "cancel" && e.success), "RPC abort was not acknowledged.");
-  console.log(`PASS: ${provider} Pi RPC cancellation ${cancelStreaming ? "after a live text delta, without a consumption barrier" : "at the response-consumption barrier"}.`);
-} catch (error) {
-  // Credential synchronization errors can retain credentials; never print the error object.
-  console.error(error instanceof assert.AssertionError ? error.message : `FAIL: ${provider} live Pi setup/test failed.`);
+  if (!only || only === "cancel") {
+    const cancelled = await runCli(model, "Count slowly from one to one thousand, one number per line. Do not use tools.", { cancel: true });
+    check(!cancelled.assistants.some(m => m.stopReason === "error"), "request failed before abort");
+    check(cancelled.headersSeen, "response instrumentation missing");
+    if (cancelStreaming) check(cancelled.streamSeen, "streaming delta missing");
+    check(cancelled.assistants.at(-1)?.stopReason === "aborted", "abort failed");
+    check(cancelled.events.some(e => e.type === "response" && e.id === "cancel" && e.success), "abort acknowledgment missing");
+    console.log(`PASS: ${provider} Pi RPC cancellation ${cancelStreaming ? "after a live text delta" : "at the response-consumption barrier"}.`);
+  }
+  console.log(only ? "PARTIAL: selected stage passed; not a full suite." : "PASS: full applicable suite.");
+} catch {
+  // Even assertion messages can retain private input. Only print local classifications.
+  console.error(`FAIL: ${stage}: ${failure}.`);
   process.exitCode = 1;
 } finally {
   if (oldPolicy === undefined) delete process.env[policyName]; else process.env[policyName] = oldPolicy;

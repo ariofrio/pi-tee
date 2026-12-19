@@ -30,6 +30,16 @@ PI_TEE_POLICY=public-builds,egress=metadata node --env-file=/path/to/private/tin
 
 For classic qualification replace `--v3` with `--classic`. Neither pin enables a worker generation. Unset `PI_TINFOIL_ROUTE` and `PI_TINFOIL_POLICY`; omit them from the private file too. The harness rejects a missing or different `PI_TEE_POLICY` before reading the API key. The pinned adapter rejects mismatched authenticated worker generations before sending. Every assistant dispatch, including the Unicode tool follow-up and RPC cancellation, must also report the selected route, verifier generation and A1/H1/G1/X2, with billing gateway disclosure only on the gateway path. A model name, discovery metadata or matching levels alone cannot establish v3.
 
+### Reading a pinned run
+
+The [probe](../../scripts/live-pi-probe.ts) emits a bounded `OBSERVED` summary before checking the stage result. A verified dispatch needs one ordered provider start, payload callback, response callback (HTTP 200), Pi response hook and provider terminal, plus the corresponding assistant terminal. Tools require two dispatches and one execution. Route, generation, levels and disclosure must match on each pick. A verified dispatch does not by itself establish successful tool use, reasoning, usage or cancellation.
+
+- `pick` is `verified`, `mismatch`, `none` (an explicit unpicked decision), or `unknown`. Missing, overlapping or stale observations cannot establish a pick. A payload callback happens **before** final request validation. Neither a pick nor a callback proves a send.
+- `status` is the response callback's status class. The SDK can reject an HTTP error without invoking that callback. `upstream` classifies a single recorded upstream cause, which can also involve evidence delivery. Neither field reports a body. Unknown terminal classifications stay unknown.
+- `wire: unobserved` means the harness does not count network sends. Missing callbacks, mismatched counts, timeouts or truncated metadata fail qualification; they establish neither no-send nor replay. Stop and investigate rather than retrying.
+
+For an authorized continuation, use the same model, generation, route and exact policy and append **one** of `--completion-only`, `--tools-only`, `--reasoning-only`, or `--cancel-only`. Check earlier receipts first and select only an unattempted stage. Tools and their follow-up form one indivisible stage; if either outcome is uncertain, skip the entire stage. The selector does not deduplicate separate invocations. Partial results never constitute a full suite.
+
 ## Cancellation
 
 Append `--cancel-stream` to abort after a live text delta without the full suite's consumption barrier; `--cancel-only` covers cancellation at response headers. Record local acknowledgement separately from remote generation-stop timing, which neither check establishes. The harness removes its temporary credential store and excludes keys/payloads from output.
