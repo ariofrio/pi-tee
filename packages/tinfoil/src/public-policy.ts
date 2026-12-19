@@ -3,14 +3,15 @@ import { GPU_POLICIES } from "./gpu-policy.js";
 import { SNP_FIRMWARE } from "./snp-measurement.js";
 import { TDX_SVN_FLOOR, TDX_COLLATERAL_FLOOR, NVIDIA_ARTIFACTS } from "pi-tee-core";
 import { WASM_ARTIFACTS } from "./wasm-artifacts.js";
-import { CERTIFICATE_CHAINS, PUBLIC_MODELS, REQUIRED_CLAIMS, WORKER_HOST } from "./worker-appraisal.js";
+import { CERTIFICATE_CHAINS, REQUIRED_CLAIMS, WORKER_HOST } from "./worker-appraisal.js";
+import { CLASSIC_MODELS, V3_DISPATCH_ENABLED } from "./worker-profile.js";
 
 // Authority/rule identity, not a catalog of deployment digests. The local
 // installation's executable/dependency inventory remains a separate contract.
 const authorityPolicy = {
   version: 3,
   profile: "tinfoil-public-builds-v3",
-  models: PUBLIC_MODELS,
+  classic: CLASSIC_MODELS,
   // Discovery is untrusted; any host in this namespace is appraised freshly.
   workerHosts: WORKER_HOST.source,
   cpu: {
@@ -33,7 +34,7 @@ const authorityPolicy = {
   issuer: "https://token.actions.githubusercontent.com",
   publicHostedWorkflows: [
     "tinfoilsh/inference/.github/workflows/containers.yml@refs/tags/vMAJOR.MINOR.PATCH",
-    ...Object.values(PUBLIC_MODELS).filter(repo => repo !== "tinfoilsh/inference").map(repo => `${repo}/.github/workflows/tinfoil-release-publish.yml@refs/tags/vMAJOR.MINOR.PATCH[+BUILD]`),
+    ...Object.values(CLASSIC_MODELS).map(repo => `${repo}/.github/workflows/tinfoil-release-publish.yml@refs/tags/vMAJOR.MINOR.PATCH[+BUILD]`),
     "tinfoilsh/cvmimage/.github/workflows/release.yml@refs/tags/vMAJOR.MINOR.PATCH",
     "tinfoilsh/cvmimage/.github/workflows/platform-release.yml@refs/tags/platform-vMAJOR.MINOR.PATCH",
     "tinfoilsh/freshness-witness/.github/workflows/freshness.yml@refs/heads/main",
@@ -47,7 +48,7 @@ const authorityPolicy = {
     requiredClaims: REQUIRED_CLAIMS, certificateChains: CERTIFICATE_CHAINS },
   localArtifacts: { ...NVIDIA_ARTIFACTS, ...WASM_ARTIFACTS },
   runtime: ["tinfoil-vllm-v1", "tinfoil-vllm-v2"],
-  v3: { config: "complete released file under model-configs, RFC 8785", guest: "+gpu IGVM",
+  v3: { dispatch: V3_DISPATCH_ENABLED, config: "complete released file under model-configs, RFC 8785", guest: "+gpu IGVM",
     freshness: "pinned registry receipt veto only, config + runtime + platform + CPU expiry", isolation: 3 },
   engineEntrypoints: ["vllm serve", "/opt/tinfoil/inference-sidecar vllm serve"],
   softwareContract: "public publishers preserve private per-boot keys, immutable runtime/model roots, closed engine egress and the NVIDIA protected channel/reset contract",

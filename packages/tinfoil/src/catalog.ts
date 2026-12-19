@@ -1,10 +1,11 @@
+import { v3Model } from "./worker-profile.js";
 import { catalogModel, chatTemplateThinking, entries, nativeEffortLevels, price, record, strings } from "pi-tee-core";
 import type { Model, OpenAICompletionsCompat } from "@earendil-works/pi-ai/compat";
 
 export const TINFOIL_BASE_URL = "https://inference.tinfoil.sh/v1";
 
 export function parseTinfoilCatalog(value: unknown) {
-  return entries(value).filter((raw) => (raw.type === "chat" || (raw.type === "safety" && raw.id === "gpt-oss-safeguard-120b")) && raw.tool_calling === true &&
+  return entries(value).filter((raw) => (raw.type === "chat" || (raw.type === "safety" && v3Model(raw.id))) && raw.tool_calling === true &&
     strings(raw.endpoints).includes("/v1/chat/completions")).map((raw) => {
     const pricing = record(raw.pricing);
     const model = catalogModel({

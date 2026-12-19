@@ -103,6 +103,36 @@ test("router dispatch is sealed to the attested key and never resent", async () 
   assert.equal(sends, 1);
 });
 
+test("auto skips gated workers, budgets classic discovery, and never replays or broadens router policy", async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const id of ["gpt-oss-120b", "glm-5-3"]) {
+      for (const policy of ["trust-provider-and-host", "public-builds,egress=metadata"] as const) {
+        const { deps, nonces } = await seams();
+        let discoveries = 0, sends = 0;
+        globalThis.fetch = async (_input, init) => {
+          discoveries++;
+          return new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true }));
+        };
+        const integration = createTinfoilProvider({ policy, router: { ...deps, wireFetch: async () => {
+          sends++;
+          return new Response("terminal", { status: 422 });
+        } }, catalogFetch: async () => Response.json({ data: [{ id, type: "chat", tool_calling: true,
+          endpoints: ["/v1/chat/completions"], context_window: 8192, pricing: { inputTokenPricePer1M: 1, outputTokenPricePer1M: 1 } }] }) });
+        await integration.initializeCatalog();
+        const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!,
+          normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] }),
+          { apiKey: "synthetic-key", timeoutMs: 900, maxRetries: 3 }).result();
+        assert.equal(result.stopReason, "error");
+        assert.equal(discoveries, id === "glm-5-3" ? 2 : 0);
+        const allowed = policy === "trust-provider-and-host";
+        assert.equal(nonces.length, allowed ? 1 : 0);
+        assert.equal(sends, allowed ? 1 : 0);
+      }
+    }
+  } finally { globalThis.fetch = original; }
+});
+
 test("the router route sends once through the provider without the Tinfoil SDK", async () => {
   const { router, nonces, deps } = await seams({ machinePolicy: "amd-genoa-dev" });
   const attempts: string[] = [];

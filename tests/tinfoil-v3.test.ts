@@ -1,16 +1,30 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { V3_PROFILE_MODELS } from "../packages/tinfoil/src/wasm-artifacts.js";
+import { discoverGatewayWorkers } from "../packages/tinfoil/src/gateway.js";
 import { createTinfoilProvider } from "../packages/tinfoil/src/index.js";
 import { discoverTinfoilWorkers } from "../packages/tinfoil/src/worker-discovery.js";
+import { createHash } from "node:crypto";
+import { verifyV3Artifacts } from "../packages/tinfoil/src/v3-artifacts.js";
 import { runWorkerV3Helper } from "../packages/tinfoil/src/wasm-verifiers.js";
 import { normalizeContext } from "@earendil-works/pi-ai/compat";
 import { appraiseWorker } from "../packages/tinfoil/src/worker-appraisal.js";
 
-const models = ["deepseek-v4-1-flash", "deepseek-v4-1-flash-1214", "gemma4-31b", "glm-5-3", "gpt-oss-120b",
-  "inkling-2-small", "kimi-k3-1-pro", "llama3-3-70b", "gpt-oss-safeguard-120b"];
+const profiles: { Models: string[] }[] = JSON.parse(readFileSync(new URL("../tools/tinfoil-v3/profiles.json", import.meta.url), "utf8"));
+const models = [...new Set(profiles.flatMap(p => p.Models))];
 const model = models[1]!;
 const host = "worker-inf3-throughput-0.tinfoil.containers.tinfoil.dev";
 test("the same reviewed chat profiles cover both routes, not shared services or arbitrary safety endpoints", async () => {
+  assert.deepEqual(V3_PROFILE_MODELS, models);
+  for (const id of models) {
+    const entry = { project: "tinfoil-inference/" + id, repo: "", tag: "v1.2.3", hosts: [host], enclaves: { [host]: {} } };
+    const signal = AbortSignal.timeout(5000);
+    assert.deepEqual(await discoverGatewayWorkers(id, signal, async () => Response.json({ [id]: entry })), [host]);
+    const workers = await discoverTinfoilWorkers({ model: id, repository: "tinfoilsh/inference", signal,
+      fetch: async () => Response.json({ models: { [id]: entry } }) });
+    assert.equal(workers[0]?.project, entry.project);
+  }
   for (const route of ["direct","gateway"] as const) {
     const provider = createTinfoilProvider({ route, catalogFetch: async () => Response.json({ data: [...models, "unknown-safety", "decision-large", "websearch"].map(id => ({
       id, type: id.includes("safe") ? "safety" : "chat", tool_calling: true, endpoints: ["/v1/chat/completions"],
@@ -32,6 +46,42 @@ test("v3 discovery binds project, not a revision, tag or chosen publisher", asyn
   }
 });
 
+test("a failed witness never poisons a later appraisal through the same delivery cache", async () => {
+  const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+  const commit = "a".repeat(40), tag = "v1.2.3", nonce = "c".repeat(64);
+  const manifest = JSON.stringify({ config: { digest: "sha256:" + sha("config") } });
+  const imageDigest = sha(manifest), configDigest = sha("measured");
+  let source = "bad", deliveries = 0, verified = 0;
+  const evidenceFetch: typeof fetch = async input => {
+    const url = new URL(String(input)), path = url.pathname;
+    if (url.hostname === "raw.githubusercontent.com") { deliveries++; return new Response(source); }
+    if (path.includes("/git/commits/")) return Response.json({ tree: { sha: "b".repeat(40) } });
+    if (path.includes("/git/trees/") || path.includes("/attestations/")) return Response.json({});
+    if (path.endsWith("/tags")) return Response.json([{ name: tag, commit: { sha: commit } }]);
+    if (path === "/token") return Response.json({ token: "synthetic" });
+    if (path.includes("/manifests/")) return new Response(manifest);
+    if (path.includes("/blobs/")) return new Response("config");
+    if (path.endsWith(".vmlinuz")) return new Response("kernel");
+    if (path.endsWith(".igvm")) return new Response("image");
+    throw Error("unexpected delivery URL");
+  };
+  const helper: typeof runWorkerV3Helper = async (input, inspect) => {
+    const fields = { model, engineCommit: commit, guestCommit: commit, platform: "tdx", imageDigest, configDigest };
+    if (inspect) return { code: 0, stdout: JSON.stringify({ ...fields, variant: "", guestTag: tag + "+gpu", kernelDigest: sha("kernel"), igvmDigest: sha("image") }) };
+    verified++;
+    if (Buffer.from(JSON.parse(input).witness.blob, "base64").toString() !== "correct") return { code: 1, stdout: "TEE_RUNTIME_CONFIG_REJECTED" };
+    return { code: 0, stdout: JSON.stringify({ ...fields, sourceCommit: commit, gpus: 1, expiresAt: new Date(Date.now() + 30000).toISOString() }) };
+  };
+  const verify = () => verifyV3Artifacts({ model, nonce, raw: JSON.stringify({ challenge: { nonce } }), signal: AbortSignal.timeout(5000),
+    allowOutdated: false, evidenceFetch }, helper);
+  await assert.rejects(verify(), /TEE_RUNTIME_CONFIG_REJECTED/);
+  source = "correct";
+  assert.equal((await verify()).model, model);
+  assert.equal((await verify()).model, model);
+  assert.equal(deliveries, 2);
+  assert.equal(verified, 3);
+});
+
 test("both v3 helper modes enforce the strict WASI input boundary", async () => {
   for (const inspect of [false, true]) {
     const result = await runWorkerV3Helper('{"model":"sample","model":"other","envelope":{"unknown":"sensitive"}}', inspect, AbortSignal.timeout(30000));
@@ -40,7 +90,7 @@ test("both v3 helper modes enforce the strict WASI input boundary", async () => 
   }
 });
 
-test("native gateway dispatch rejects malformed v3 evidence before sending credentials or a prompt", async () => {
+test("gated native dispatch skips workers; independent ratings still reject malformed evidence without credentials", async () => {
   const original = globalThis.fetch;
   const calls: string[] = [];
   globalThis.fetch = async (input, init) => {
@@ -63,8 +113,39 @@ test("native gateway dispatch rejects malformed v3 evidence before sending crede
       normalizeContext({ messages: [{ role: "user", content: "synthetic prompt", timestamp: 1 }] }),
       { apiKey: "synthetic-key", maxRetries: 5 }).result();
     assert.equal(result.stopReason, "error");
+    assert.deepEqual(calls, []);
+    assert.match(integration.getReport().routeDecisions![0]!.reason, /TEE_V3_QUALIFICATION_PENDING/);
+    const ratings = await integration.discoverRatings("synthetic-key", AbortSignal.timeout(5000));
+    await assert.rejects(ratings.routes[0]!.appraise(model, "public-builds,egress=metadata", AbortSignal.timeout(5000)), /TEE_ENVELOPE_REJECTED/);
     assert.deepEqual(calls, ["/catalog", "/.well-known/tinfoil-attestation"]);
     assert.equal(integration.getReport().publicBuildVerification, "not-established");
+  } finally { globalThis.fetch = original; }
+});
+
+test("even a classic-capable model stops on v3 discovery before worker appraisal", async () => {
+  const id = "glm-5-3";
+  const original = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const { pathname } = new URL(request.url);
+    calls.push(pathname);
+    assert.equal(request.headers.get("authorization"), null);
+    assert.equal(request.body, null);
+    const entry = { repo: "", project: "tinfoil-inference/" + id, tag: "v1.2.3", hosts: [host], enclaves: { [host]: {} } };
+    return Response.json(pathname === "/catalog" ? { [id]: entry } : { models: { [id]: entry } });
+  };
+  try {
+    const integration = createTinfoilProvider({ policy: "public-builds,egress=metadata", catalogFetch: async () => Response.json({ data: [{
+      id, type: "chat", tool_calling: true, endpoints: ["/v1/chat/completions"], context_window: 8192,
+      pricing: { inputTokenPricePer1M: 1, outputTokenPricePer1M: 2 },
+    }] }) });
+    await integration.initializeCatalog();
+    const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!,
+      normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] }), { apiKey: "synthetic-key" }).result();
+    assert.equal(result.errorMessage, "TEE_POLICY_ROUTE_REJECTED");
+    assert.deepEqual(calls, ["/.well-known/tinfoil-proxy", "/catalog"]);
+    assert.equal(integration.getReport().routeDecisions?.filter(d => d.reason.includes("TEE_V3_QUALIFICATION_PENDING")).length, 2);
   } finally { globalThis.fetch = original; }
 });
 

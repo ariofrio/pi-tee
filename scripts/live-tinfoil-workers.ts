@@ -4,15 +4,15 @@ import { resolve } from "node:path";
 import { readBoundedBody, record } from "../packages/core/src/index.js";
 import { discoverTinfoilWorkers } from "../packages/tinfoil/src/worker-discovery.js";
 
-import { PUBLIC_MODELS as repositories } from "../packages/tinfoil/src/worker-profile.js";
+import { classicRepo, INFERENCE_REPO, WORKER_MODELS } from "../packages/tinfoil/src/worker-profile.js";
 // This probe discovers/collects evidence; it does not qualify these publishers or workers.
 const saveEvidence = process.argv.includes("--save-evidence");
 if (process.argv.slice(2).some(arg => arg !== "--save-evidence")) throw new Error("Only --save-evidence is supported.");
 const directory = resolve(".scratch/work/worker-discovery-evidence");
 if (saveEvidence) await mkdir(directory, { recursive: true, mode: 0o700 });
 const signal = AbortSignal.timeout(180000);
-const groups = await Promise.all(Object.entries(repositories).map(async ([model, repository]) => ({
-  model, repository, candidates: await discoverTinfoilWorkers({ model, repository, signal }).catch(() => {
+const groups = await Promise.all(WORKER_MODELS.map(async model => ({
+  model, candidates: await discoverTinfoilWorkers({ model, repository: classicRepo(model) ?? INFERENCE_REPO, signal }).catch(() => {
     signal.throwIfAborted();
     console.log(JSON.stringify({ model, discovery: "unavailable", hardwareVerified: false, inferenceQualified: false }));
     return [];

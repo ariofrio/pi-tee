@@ -5,9 +5,9 @@ import { verifyPublicBuildArtifacts } from "./public-build.js";
 import { assessGuestConfinement, guestSourceNow, type loadGuestSource } from "./guest-confinement.js";
 export { CERTIFICATE_CHAINS, REQUIRED_CLAIMS } from "pi-tee-core";
 
-import { INFERENCE_REPO, PUBLIC_MODELS, WORKER_HOST, type PublicModel } from "./worker-profile.js";
+import { classicRepo, INFERENCE_REPO, V3_DISPATCH_ENABLED, WORKER_HOST, v3Model } from "./worker-profile.js";
 import { verifyV3Artifacts } from "./v3-artifacts.js";
-export { PUBLIC_MODELS, WORKER_HOST, type PublicModel };
+export { WORKER_HOST };
 
 const MAX_EARLY_GPUS = Math.max(...Object.values(GPU_POLICIES).map(rule => rule.maxGpus));
 
@@ -19,7 +19,7 @@ function requireCondition(ok: unknown, code: string): asserts ok { if (!ok) thro
  * quote-bound endpoint keys only after all of it passes.
  */
 export async function appraiseWorker(options: {
-  model: PublicModel; host: string; claimedTag?: string; expectedV3?: boolean; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch; nvidiaCollateralOrigin?: string;
+  model: string; host: string; claimedTag?: string; expectedV3?: boolean; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch; nvidiaCollateralOrigin?: string;
   policy?: SecurityPolicy;
   /** External authenticated verifier seam; production uses the bundled helper. */
   verifyArtifacts?: typeof verifyPublicBuildArtifacts;
@@ -32,8 +32,8 @@ export async function appraiseWorker(options: {
   checkedAt: number; expiresAt: number; workloadDigest: string; platformDigest: string;
   cvmManifestDigest: string; imageDigest: string; configDigest: string; platform: "tdx" | "sev-snp"; gpus: number;
 } }> {
-  const repo = PUBLIC_MODELS[options.model];
-  requireCondition(repo && WORKER_HOST.test(options.host), "TEE_REQUEST_REJECTED");
+  const classic = classicRepo(options.model, !!options.attestationRelay);
+  requireCondition((classic || v3Model(options.model)) && WORKER_HOST.test(options.host), "TEE_REQUEST_REJECTED");
   const challengeAt = Date.now();
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(240000)]);
   signal.throwIfAborted();
@@ -63,12 +63,13 @@ export async function appraiseWorker(options: {
   try {
     const v3 = envelope?.collateral_format === "https://tinfoil.sh/predicate/attestation-collaterals/v3";
     requireCondition(options.expectedV3 === undefined || options.expectedV3 === v3, "TEE_ENVELOPE_REJECTED");
-    requireCondition(v3 || (repo !== INFERENCE_REPO && !(options.attestationRelay && options.model === "gemma4-31b")), "TEE_ENVELOPE_REJECTED");
+    const repo = v3 ? (v3Model(options.model) && INFERENCE_REPO) : classic;
+    requireCondition(repo, "TEE_ENVELOPE_REJECTED");
     if (v3 && policy.verifier === "nras") throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     const request = { raw, nonce, signal, repo, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current" };
     const build = v3 ? await verifyV3Artifacts({ ...request, model: options.model, claimedTag: options.claimedTag })
       : await (options.verifyArtifacts ?? verifyPublicBuildArtifacts)(request);
-    requireCondition(build.repo === (v3 ? INFERENCE_REPO : repo) && (build.platform === "tdx" || build.platform === "sev-snp"), "TEE_PUBLIC_BUILD_REJECTED");
+    requireCondition(build.repo === repo && (build.platform === "tdx" || build.platform === "sev-snp"), "TEE_PUBLIC_BUILD_REJECTED");
     requireCondition(typeof build.machinePolicy === "string" && build.machinePolicy.endsWith("-prod"), "TEE_CPU_POLICY_REJECTED");
     requireCondition(build.hostLevel === 1 || (build.hostLevel === 2 && policy.host !== "current"), "TEE_CPU_POLICY_REJECTED");
     // Report-only and never awaited: criteria come from a guest source this
@@ -107,7 +108,7 @@ export async function appraiseWorker(options: {
     requireCondition(Number.isSafeInteger(expiresAt) && expiresAt > checkedAt, "TEE_PUBLIC_SESSION_REJECTED");
     // This is a release gate, not a policy toggle. No path (including
     // gpu=unchecked) may dispatch before GPU integration and independent review.
-    if (v3) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
+    if (v3 && !V3_DISPATCH_ENABLED) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     return { tls: tls.data, hpke: hpke.data, security: {
       route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: build.hostLevel, gpu: rating.gpu, egress: 2, build: 3, review: 3, isolationCriteria,
       observed: [options.host, `${build.platform}; ${count} GPUs declared by the authenticated release.`, ...rating.observed,

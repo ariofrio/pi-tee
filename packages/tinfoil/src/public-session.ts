@@ -3,7 +3,8 @@ import { connect as netConnect } from "node:net";
 import { assessRoute, compareRoutes, parsePolicy, RouteRejection, TeeError, type SecurityPolicy, type PublicBuildProfile, type SdkTransport } from "pi-tee-core";
 import { openEncryptedWorkerTransport } from "./direct.js";
 import { PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, PUBLIC_BUILD_PROFILE_ID } from "./public-policy.js";
-import { appraiseWorker, PUBLIC_MODELS, type PublicModel } from "./worker-appraisal.js";
+import { appraiseWorker } from "./worker-appraisal.js";
+import { classicRepo, INFERENCE_REPO, V3_DISPATCH_ENABLED, WORKER_MODELS } from "./worker-profile.js";
 import { discoverTinfoilWorkers } from "./worker-discovery.js";
 
 // Requests address this canonical endpoint; the transport dials only the
@@ -21,13 +22,14 @@ const lastHealthy = new Map<string, string>();
 const REUSE_MARGIN_MS = 5000;
 const reusable = new Map<string, { host: string; keys: WorkerKeys }>();
 
-function isPublicModel(model: string): model is PublicModel { return Object.hasOwn(PUBLIC_MODELS, model); }
+function isPublicModel(model: string) { return WORKER_MODELS.includes(model); }
 
 type WorkerKeys = Awaited<ReturnType<typeof appraiseWorker>>;
 type SelectionDeps = {
-  discover: (model: PublicModel, signal: AbortSignal) => Promise<string[]>;
+  dispatch: boolean;
+  discover: (model: string, signal: AbortSignal) => Promise<string[]>;
   reachable: (hosts: string[], signal: AbortSignal) => Promise<string[]>;
-  appraise: (model: PublicModel, host: string, signal: AbortSignal) => Promise<WorkerKeys>;
+  appraise: (model: string, host: string, signal: AbortSignal) => Promise<WorkerKeys>;
 };
 
 // TCP reachability only: many advertised workers accept no direct
@@ -70,7 +72,7 @@ function probe(host: string, signal: AbortSignal): Promise<boolean> {
 }
 
 /** `scope` names the route; without it, every call appraises afresh. */
-export async function selectPublicWorker(model: PublicModel, signal: AbortSignal, deps: Partial<SelectionDeps> = {}, policy: SecurityPolicy = parsePolicy(), scope?: string) {
+export async function selectPublicWorker(model: string, signal: AbortSignal, deps: Partial<SelectionDeps> = {}, policy: SecurityPolicy = parsePolicy(), scope?: string) {
   const reuseKey = scope !== undefined && policy.appraisal === "reuse" ? JSON.stringify([scope, model, { ...policy, warnings: undefined }]) : undefined;
   // The selection is leased to one dispatch. Settling it complete makes it
   // reusable; anything else, or never settling, leaves it out of the cache.
@@ -93,14 +95,15 @@ export async function selectPublicWorker(model: PublicModel, signal: AbortSignal
     return { host: stored.host, keys, settle: lease(stored) };
   }
   let claimedTag: string | undefined, expectedV3: boolean | undefined;
-  const discover = deps.discover ?? (async (model: PublicModel, signal: AbortSignal) => {
-    const workers = await discoverTinfoilWorkers({ model, repository: PUBLIC_MODELS[model], signal });
+  const discover = deps.discover ?? (async (model: string, signal: AbortSignal) => {
+    const workers = await discoverTinfoilWorkers({ model, repository: classicRepo(model) ?? INFERENCE_REPO, signal });
     claimedTag = workers[0]?.claimedTag;
     expectedV3 = workers[0]?.project !== undefined;
+    if (deps.dispatch && expectedV3 && !V3_DISPATCH_ENABLED) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     return workers.map(candidate => candidate.host);
   });
   const reachable = deps.reachable ?? reachableHosts;
-  const appraise = deps.appraise ?? ((model: PublicModel, host: string, signal: AbortSignal) => appraiseWorker({ model, host, claimedTag, expectedV3, signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]), policy }));
+  const appraise = deps.appraise ?? ((model: string, host: string, signal: AbortSignal) => appraiseWorker({ model, host, claimedTag, expectedV3, signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]), policy }));
   const candidates = await reachable(await discover(model, signal), signal);
   signal.throwIfAborted();
   for (let index = candidates.length - 1; index > 0; index--) {
@@ -179,9 +182,9 @@ export function reuseAfterCompleteResponse(signal: AbortSignal, transport: SdkTr
     } };
 }
 
-export async function openRatedPublicWorkerTransport(signal: AbortSignal, model: string, policy: SecurityPolicy) {
+export async function openRatedPublicWorkerTransport(signal: AbortSignal, model: string, policy: SecurityPolicy, selection = { signal, dispatch: false }) {
   if (!isPublicModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
-  const { host, keys, settle } = await selectPublicWorker(model, signal, {}, policy, "tinfoil-direct");
+  const { host, keys, settle } = await selectPublicWorker(model, selection.signal, { dispatch: selection.dispatch }, policy, "tinfoil-direct");
   const { platform: _platform, gpus: _gpus, ...admission } = keys.publicBuild;
   return {
     security: keys.security,
@@ -210,7 +213,7 @@ export const PUBLIC_BUILD_PROFILE: PublicBuildProfile = Object.freeze({
     "The owned TLS/EHBP transport binds keys before credentials/body, sends once and uses a fresh encrypted cache salt. This contract covers its dispatches; whole-Pi-session protection remains unestablished.",
   ]),
   authorityPolicyDigest: PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST,
-  modelIds: Object.freeze(Object.keys(PUBLIC_MODELS)),
+  modelIds: WORKER_MODELS,
   baseUrl: PUBLIC_BUILD_BASE_URL,
   async openSession({ signal, model }: Parameters<PublicBuildProfile["openSession"]>[0]) {
     if (!isPublicModel(model.id)) throw new TeeError("TEE_MODEL_UNAVAILABLE");

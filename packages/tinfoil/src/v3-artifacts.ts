@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { fetchUpstream, readBoundedBody, TeeError } from "pi-tee-core";
 import { runWorkerV3Helper } from "./wasm-verifiers.js";
-import { INFERENCE_REPO, PUBLIC_MODELS, type PublicModel } from "./worker-profile.js";
+import { INFERENCE_REPO, v3Model } from "./worker-profile.js";
 
 const cvm = "tinfoilsh/cvmimage";
 const image = "tinfoilsh/inference/vllm";
@@ -24,36 +24,42 @@ function requireValue(condition: unknown, code = rejected): asserts condition {
 }
 
 export async function verifyV3Artifacts(options: {
-  raw: string; model: PublicModel; nonce: string; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch;
+  raw: string; model: string; nonce: string; signal: AbortSignal; evidenceFetch?: typeof globalThis.fetch;
   allowOutdated: boolean; claimedTag?: string;
-}) {
+}, helper = runWorkerV3Helper) {
   const { raw, model, nonce, allowOutdated, signal } = options;
   const fetch = options.evidenceFetch ?? globalThis.fetch;
   const cache = caches.get(fetch) ?? new Map<string, Buffer>();
   caches.set(fetch, cache);
-  async function get(url: string, opts: { limit?: number; hash?: string; immutable?: boolean; headers?: Record<string, string>; blob?: boolean } = {}) {
-    signal.throwIfAborted();
-    const key = opts.hash ?? (opts.immutable ? url : undefined);
-    const cached = key && cache.get(key);
-    if (cached) return cached;
-    const response = await fetchUpstream(fetch, url, { signal, headers: opts.headers, redirect: opts.blob ? "follow" : "error" }, "evidence", failure);
-    const bytes = Buffer.from(await readBoundedBody(response.body, opts.limit ?? 2 * 1024 * 1024, signal));
-    if (opts.hash) requireValue(sha256(bytes) === opts.hash, "TEE_PUBLIC_BUILD_SIGNATURE_REJECTED");
-    if (key) {
+  // Only the successful witness and its common inputs enter the shared
+  // cache. A rejected release or late parallel response stays request-local.
+  const common = new Map<string, Buffer>();
+  function publish(verified: Map<string, Buffer>) {
+    for (const [key, bytes] of verified) {
       let size = bytes.length;
       for (const b of cache.values()) size += b.length;
       if (size > 64 * 1024 * 1024 || cache.size >= 128) cache.clear();
       cache.set(key, bytes);
     }
+  }
+  async function get(url: string, opts: { limit?: number; hash?: string; stage?: Map<string, Buffer>; headers?: Record<string, string>; blob?: boolean } = {}) {
+    signal.throwIfAborted();
+    const key = opts.hash ?? (opts.stage ? url : undefined);
+    const cached = key && cache.get(key);
+    if (cached) return cached;
+    const response = await fetchUpstream(fetch, url, { signal, headers: opts.headers, redirect: opts.blob ? "follow" : "error" }, "evidence", failure);
+    const bytes = Buffer.from(await readBoundedBody(response.body, opts.limit ?? 2 * 1024 * 1024, signal));
+    if (opts.hash) requireValue(sha256(bytes) === opts.hash, "TEE_PUBLIC_BUILD_SIGNATURE_REJECTED");
+    if (key) (opts.stage ?? common).set(key, bytes);
     return bytes;
   }
-  async function source(repo: typeof cvm | typeof INFERENCE_REPO, id: string) {
+  async function source(repo: typeof cvm | typeof INFERENCE_REPO, id: string, stage = common) {
     requireValue(commit.test(id));
     const git = `https://api.github.com/repos/${repo}/git`;
-    const object = await get(`${git}/commits/${id}`, { immutable: true, limit: 256 * 1024 });
+    const object = await get(`${git}/commits/${id}`, { stage, limit: 256 * 1024 });
     const tree = parse(object)?.tree?.sha;
     requireValue(typeof tree === "string" && commit.test(tree));
-    return { commit: b64(object), tree: b64(await get(`${git}/trees/${tree}?recursive=1`, { immutable: true, limit: 1024 * 1024 })) };
+    return { commit: b64(object), tree: b64(await get(`${git}/trees/${tree}?recursive=1`, { stage, limit: 1024 * 1024 })) };
   }
   let anonymous: Promise<string> | undefined;
   async function registry(kind: "manifests" | "blobs", ref: string) {
@@ -78,13 +84,13 @@ export async function verifyV3Artifacts(options: {
     // raw was parsed as exactly one value, but must reach the strict
     // verifier unmodified (including any duplicate member spellings).
     const input = JSON.stringify({ model, nonce, allowOutdated, ...metadata });
-    const result = await runWorkerV3Helper(`${input.slice(0, -1)},"envelope":${raw}}`, inspect, signal);
+    const result = await helper(`${input.slice(0, -1)},"envelope":${raw}}`, inspect, signal);
     const code = result.stdout.trim();
     if (result.code !== 0) throw new TeeError(errors.has(code) ? code : rejected);
     return JSON.parse(result.stdout);
   }
   try {
-    requireValue(Object.hasOwn(PUBLIC_MODELS, model) && digest.test(nonce) && JSON.parse(raw)?.challenge?.nonce === nonce, "TEE_ENVELOPE_REJECTED");
+    requireValue(v3Model(model) && digest.test(nonce) && JSON.parse(raw)?.challenge?.nonce === nonce, "TEE_ENVELOPE_REJECTED");
     const hints = await check({}, true);
     requireValue(hints.platform === "tdx" || hints.platform === "sev-snp");
     requireValue([hints.imageDigest, hints.configDigest, hints.kernelDigest, hints.igvmDigest].every(x => typeof x === "string" && digest.test(x)));
@@ -117,14 +123,17 @@ export async function verifyV3Artifacts(options: {
     for (const { name, commit: { sha } } of eligible.slice(0, 8)) {
       signal.throwIfAborted();
       try {
-        const blob = await get(`https://raw.githubusercontent.com/${INFERENCE_REPO}/${sha}/model-configs/${model}${hints.variant}.json`, { immutable: true, limit: 1 << 20 });
+        const stage = new Map<string, Buffer>();
+        const blob = await get(`https://raw.githubusercontent.com/${INFERENCE_REPO}/${sha}/model-configs/${model}${hints.variant}.json`, { stage, limit: 1 << 20 });
         const id = sha256(await registry("manifests", name));
-        const [tree, attestations] = await Promise.all([source(INFERENCE_REPO, sha), get(`${api}/attestations/sha256:${id}?per_page=100`, { immutable: true })]);
+        const [tree, attestations] = await Promise.all([source(INFERENCE_REPO, sha, stage), get(`${api}/attestations/sha256:${id}?per_page=100`, { stage })]);
         const witness = { tag: name, digest: id, source: tree, attestations: b64(attestations), blob: b64(blob) };
         const build = await check({ engine, guest, ...deployed, kernel: b64(kernel), image: b64(igvm), witness }, false);
         requireValue(build.model === model && build.sourceCommit === sha && build.engineCommit === hints.engineCommit && build.guestCommit === hints.guestCommit &&
           build.platform === hints.platform && build.configDigest === hints.configDigest && build.imageDigest === hints.imageDigest &&
           Number.isSafeInteger(build.gpus) && build.gpus > 0 && Date.parse(build.expiresAt) > Date.now());
+        publish(common);
+        publish(stage);
         return { ...build, repo: INFERENCE_REPO, cvmCommit: build.guestCommit, cvmManifestDigest: build.manifestDigest,
           digest: build.configDigest, runtimeConfig: { profile: "tinfoil-vllm-v2", gpus: build.gpus, configDigest: build.configDigest },
           containerBuild: { imageDigest: build.imageDigest } };

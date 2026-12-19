@@ -6,7 +6,9 @@ Load `packages/tinfoil/dist/extension.js` from the [locked checkout](../quick-st
 
 Classic public admission covers `gemma4-31b`, `deepseek-v4-1-flash` and `glm-5-3` when the live catalog and workers qualify. Current protected workers can meet the default `public-builds,egress=metadata`. [Admission table](../providers.md), [exact publisher/manufacturer and key-custody contract](../contracts/tinfoil-public-builds.md).
 
-[V3 discovery](../contracts/tinfoil-public-builds.md#v3-worker-candidates) also covers DeepSeek 1214, GPT-OSS, tool-capable Safeguard, Inkling, Kimi and Llama. **V3 cannot dispatch yet**, even if the CPU and public releases verify. GPU integration, live qualification and independent review remain necessary. Earlier results do not qualify these workers.
+[V3 discovery](../contracts/tinfoil-public-builds.md#v3-worker-candidates) also covers DeepSeek 1214, GPT-OSS, tool-capable Safeguard, Inkling, Kimi and Llama. **V3 cannot dispatch yet**, even if the CPU and public releases verify. Live qualification and independent review remain necessary. Earlier results do not qualify these workers.
+
+The [verifier profiles](../../tools/tinfoil-v3/README.md#model-eligibility) supply v3 catalog eligibility. While gated, dispatch skips v3-only worker routes outright and stops mixed-generation discovery before probing a v3 project. Prompt-free ratings can still appraise those projects but get no keys. In auto mode each worker route gets a share of the remaining time, reserving shares for later eligible routes and the send. That timer does not own the selected stream. The router remains unavailable unless its own levels satisfy the request policy; a dispatch failure never starts another send.
 
 Every dispatch freshly appraises CPU evidence, public guest/workload/container/runtime inputs, quote-bound serving keys, declared serving-GPU coverage and applicable hardware checks. Authenticated compatible releases from the named workflows update automatically without maintained deployment pins; B3/S3 is neither independent reproduction nor per-release review.
 
