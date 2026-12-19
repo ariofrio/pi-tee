@@ -28,8 +28,8 @@ async function stat(path: string) {
 
 type Directory = { path: string; dev: number; ino: number };
 async function current(dir: Directory) {
-  const info = await lstat(dir.path);
-  return info.isDirectory() && info.dev === dir.dev && info.ino === dir.ino &&
+  const info = await stat(dir.path);
+  return info?.isDirectory() && info.dev === dir.dev && info.ino === dir.ino &&
     info.uid === process.getuid!() && !(info.mode & 0o077);
 }
 
@@ -62,21 +62,43 @@ function safe(file: Stats) {
   return file.isFile() && file.nlink === 1 && file.uid === process.getuid!() && (file.mode & 0o077) === 0;
 }
 
-async function read(dir: Directory | undefined, name: string) {
+// Ordinary proofs can miss on a race. For a REST guard, a displaced
+// inode is not evidence of an absent deadline: reopen the published name.
+async function read(dir: Directory | undefined, name: string, guard?: AbortSignal) {
   if (!dir) return;
-  try {
-    if (!await current(dir)) return;
-    const path = join(dir.path, name);
-    const before = await lstat(path);
-    if (!safe(before) || before.size > limit) return;
-    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const path = join(dir.path, name);
+  for (let attempt = 0; attempt < (guard ? 3 : 1); attempt++) {
+    guard?.throwIfAborted();
     try {
-      const info = await file.stat();
-      if (!safe(info) || info.dev !== before.dev || info.ino !== before.ino || info.size > limit) return;
-      const bytes = Buffer.alloc(info.size);
-      if ((await file.read(bytes)).bytesRead === info.size) return bytes;
-    } finally { await file.close(); }
-  } catch { return; }
+      if (!await current(dir)) return;
+      const before = await stat(path);
+      if (!before) return;
+      if (before.nlink === 0) continue;
+      if (!safe(before) || before.size > limit) return;
+      const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const info = await file.stat();
+        if (info.nlink === 0 || info.dev !== before.dev || info.ino !== before.ino) continue;
+        if (!safe(info) || info.size > limit) return;
+        const bytes = Buffer.alloc(info.size);
+        if ((await file.read(bytes)).bytesRead !== info.size) continue;
+        if (guard) {
+          // Keep the descriptor open through revalidation to prevent inode reuse.
+          const after = await stat(path);
+          if (!after || after.nlink === 0 || after.dev !== info.dev || after.ino !== info.ino) continue;
+          if (!safe(after)) return;
+          if (after.size !== info.size) continue;
+        }
+        return bytes;
+      } finally { await file.close(); }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+    }
+  }
+  if (guard) {
+    guard.throwIfAborted();
+    throw new RestBackoff();
+  }
 }
 
 // As in the collateral store, an empty SQLite file supplies a kernel lock
@@ -186,9 +208,9 @@ function witnessProof(w: Witness): Witness {
 }
 
 const maxBackoff = 3600000;
-function deadline(bytes: Buffer | undefined, now: number) {
+function deadline(bytes: Buffer | undefined, now: number, since = now) {
   const value = Number(bytes?.toString());
-  return Number.isSafeInteger(value) && value > now && value <= now + maxBackoff ? value : 0;
+  return Number.isSafeInteger(value) && value > since && value <= now + maxBackoff ? value : 0;
 }
 
 export class RestBackoff extends TeeError {
@@ -223,14 +245,17 @@ export class ProofStore {
   // it on REST misses, not when an authenticated proof can be reverified.
   async github(fetch: typeof globalThis.fetch, input: string | URL | Request, init?: RequestInit) {
     const name = "rest-reset";
-    const disk = await read(this.dir, name);
+    // Don't spend quota if the old deadline expires while closing the
+    // descriptor: a longer deadline may already have replaced it.
+    const started = Date.now();
+    const disk = await read(this.dir, name, this.signal);
+    this.signal.throwIfAborted();
     const now = Date.now();
-    const active = Math.max(deadline(this.memory.get(name), now), deadline(disk, now));
+    const active = Math.max(deadline(this.memory.get(name), now), deadline(disk, now, started));
     if (active) {
       this.memory.set(name, Buffer.from(String(active)));
       throw new RestBackoff();
     }
-    this.signal.throwIfAborted();
     const response = await fetch(input, init);
     const received = Date.now();
     const exhausted = response.headers.get("x-ratelimit-remaining") === "0";

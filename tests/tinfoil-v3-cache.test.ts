@@ -164,6 +164,23 @@ test("REST backoff starts at receipt and a later short limit cannot shorten a co
   } finally { Date.now = clock; }
 });
 
+test("cooldown replacement never opens a REST window, even on expiry or repeated churn", posix, async t => {
+  const dir = await directory(t);
+  const { stdout } = await promisify(execFile)("node", ["--import", "tsx", "tests/fixtures/tinfoil-v3-reader.mjs", dir],
+    { timeout: 30000 });
+  assert.deepEqual(JSON.parse(stdout), {
+    "before-open": 0, "after-open": 0, "after-stat": 0, closing: 0, churn: 0, abort: 0,
+  });
+});
+
+test("a missing cache directory is not a contested REST deadline", posix, async t => {
+  const dir = await directory(t);
+  const root = await proofDirectory(true, dir);
+  const store = new ProofStore(root, new Map(), new AbortController().signal);
+  await rm(dir, { recursive: true });
+  assert.equal((await store.github(async () => new Response(null), api)).status, 200);
+});
+
 test("a cooldown learned from another process stays bounded and survives disk loss", posix, async t => {
   const dir = await directory(t);
   const root = await proofDirectory(true, dir);
