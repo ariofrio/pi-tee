@@ -4,6 +4,8 @@ tools/nvidia-native/openssl.cnf text eol=lf
 tools/nvidia-native/patches/*.patch text eol=lf
 packages/core/wasm/* -text
 packages/tinfoil/wasm/* -text
+# Preserve upstream whitespace in the generated dependency notices.
+packages/tinfoil/wasm/V3_THIRD_PARTY_LICENSES.txt -whitespace
 packages/privatemode/wasm/* -text
 packages/privatemode/manifests/*.json -text
 tools/github-release-verifier/github_trusted_root.json -text
