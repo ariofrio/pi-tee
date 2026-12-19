@@ -2,7 +2,7 @@ import {
   assessRoute, createTeeProvider, resolvePolicy, type SecurityPolicy,
   TeeError, type PolicyMode,
 } from "pi-tee-core";
-import { openRatedPublicWorkerTransport } from "./public-session.js";
+import { openRatedPublicWorkerTransport, type WorkerSelection } from "./public-session.js";
 import { GATEWAY_LIMITATIONS, openRatedGatewayTransport } from "./gateway.js";
 import { classicRepo, WORKER_MODELS, V3_DISPATCH_ENABLED } from "./worker-profile.js";
 import { PUBLIC_BUILD_PROFILE_ENABLED } from "./public-policy.js";
@@ -35,15 +35,16 @@ export function createTinfoilProvider(options: {
   // Only dispatch supplies remainingMs. Ratings must still measure gated
   // routes. Bound selection separately so it cannot abort an owned stream.
   type WorkerRequest = { signal: AbortSignal; model: { id: string }; policy: SecurityPolicy; remainingMs?: number };
-  function selection({ signal, model, policy, remainingMs }: WorkerRequest, direct: boolean) {
-    if (remainingMs === undefined) return { signal, dispatch: false };
+  function selection({ model, policy, remainingMs }: WorkerRequest, direct: boolean): WorkerSelection {
+    if (remainingMs === undefined) return { dispatch: false };
     if (!V3_DISPATCH_ENABLED && !classicRepo(model.id, !direct)) {
       throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
     }
-    if (route !== "auto") return { signal, dispatch: true };
+    if (route !== "auto") return { dispatch: true };
     // Reserve one share each for later eligible routes and the actual send.
     const shares = 2 + Number(direct) + Number(assessRoute(policy, ROUTER_POTENTIAL).accepted);
-    return { signal: AbortSignal.any([signal, AbortSignal.timeout(Math.floor(remainingMs / shares))]), dispatch: true };
+    const ms = Math.floor(remainingMs / shares);
+    return { dispatch: true, budget: { signal: AbortSignal.timeout(ms), deadline: performance.now() + ms } };
   }
   return createTeeProvider({
     id: "tinfoil", name: "Tinfoil", baseUrl: TINFOIL_BASE_URL, apiKeyEnv: "TINFOIL_API_KEY",

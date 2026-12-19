@@ -302,10 +302,15 @@ export function createTeeProvider(definition: ProviderDefinition) {
     const timeout = typeof requestedTimeout === "number" && Number.isFinite(requestedTimeout) && requestedTimeout >= 0 ? Math.min(Math.floor(requestedTimeout), 600_000) : 600_000;
     const deadline = performance.now() + timeout;
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeout), ...(options?.signal ? [options.signal] : [])]);
+    // The event loop can deliver timeout callbacks after a route resolves.
+    const checkDeadline = () => {
+      if (performance.now() >= deadline) controller.abort();
+      signal.throwIfAborted();
+    };
     active.add(controller);
     const source = lazyStream(requested, async () => {
       delete report.routeDecisions;
-      signal.throwIfAborted();
+      checkDeadline();
       if (!definition.routes && requestMode === "public-builds" && publicProfiles.length === 0) throw new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
       if (!definition.routes && requestMode === "public-builds" && requestPolicy.egress === "none") throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
       const canonical = canonicalModel(catalog, requested);
@@ -318,9 +323,12 @@ export function createTeeProvider(definition: ProviderDefinition) {
         const sessions: { security: RouteSecurity; transport: SdkTransport; admission?: PublicBuildAdmission }[] = [];
         try {
           const routes = definition.routes;
+          const stale = (session: typeof sessions[number]) =>
+            expired(session.transport) || (session.admission !== undefined && session.admission.expiresAt <= Date.now());
           const appraise = async (route: TeeRouteDefinition) => {
+            checkDeadline();
             if (!routeAvailable(route, canonical)) return;
-            if (route.fallbackFor && sessions.some(session => session.security.route === route.fallbackFor && compareRoutes(session.security, route.potential) <= 0)) {
+            if (route.fallbackFor && sessions.some(session => session.security.route === route.fallbackFor && !stale(session) && compareRoutes(session.security, route.potential) <= 0)) {
               decisions.push({ route: route.id, accepted: false, picked: false, reason: `Not appraised: ${route.fallbackFor} qualifies. ${route.preferenceReason ?? "Preferred route qualifies."}`, trusts: [], gaps: [] });
               return;
             }
@@ -358,10 +366,23 @@ export function createTeeProvider(definition: ProviderDefinition) {
           } else {
             for (const route of routes) await appraise(route);
           }
+          checkDeadline();
+          // A route may expire during a later appraisal. Discard it before
+          // ranking, not after choosing it over a still-valid session.
+          const hadQualified = sessions.length > 0;
+          for (let i = sessions.length - 1; i >= 0; i--) {
+            const session = sessions[i]!;
+            if (!stale(session)) continue;
+            sessions.splice(i, 1);
+            session.transport.dispose?.();
+            const decision = decisions.find(d => d.route === session.security.route)!;
+            decision.accepted = false;
+            decision.reason = "TEE_PUBLIC_SESSION_REJECTED";
+          }
           sessions.sort((a, b) => compareRoutes(a.security, b.security));
           const picked = sessions.shift();
           report.routeDecisions = decisions;
-          if (!picked) throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
+          if (!picked) throw new TeeError(hadQualified ? "TEE_PUBLIC_SESSION_REJECTED" : "TEE_POLICY_ROUTE_REJECTED");
           transport = picked.transport;
           admission = picked.admission && Object.freeze(structuredClone(picked.admission));
           checkAdmission(admission, canonical);
@@ -398,14 +419,14 @@ export function createTeeProvider(definition: ProviderDefinition) {
         // Non-public dispatch requires an explicitly rated route; no legacy SDK bypass.
         throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
       }
-      signal.throwIfAborted();
+      checkDeadline();
       const baseUrl = captured.baseUrl ?? definition.baseUrl;
       checkEndpoint(baseUrl);
       const ownedFetch = captured.fetch;
       const fetch = guardChatFetch({
         topLevelEfforts: definition.clampTopLevelEffort ? { ...canonical.thinkingLevelMap } : undefined,
         fetch: async (input, init) => {
-          signal.throwIfAborted();
+          checkDeadline();
           if (requestEpoch !== policyEpoch || (admission && Date.now() >= admission.expiresAt) || expired(transport)) {
             rejection = "TEE_PUBLIC_SESSION_REJECTED";
             throw new TeeError(rejection);

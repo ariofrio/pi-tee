@@ -104,7 +104,10 @@ test("router dispatch is sealed to the attested key and never resent", async () 
 });
 
 test("auto skips gated workers, budgets classic discovery, and never replays or broadens router policy", async () => {
-  const original = globalThis.fetch;
+  const original = globalThis.fetch, timeout = AbortSignal.timeout;
+  // Expire only the auto-selection shares, not the caller or discovery
+  // deadlines. Keep ample real time for crypto on busy CI runners.
+  AbortSignal.timeout = ms => timeout(ms > 10000 && ms < 60000 ? 50 : ms);
   try {
     for (const id of ["gpt-oss-120b", "glm-5-3"]) {
       for (const policy of ["trust-provider-and-host", "public-builds,egress=metadata"] as const) {
@@ -122,7 +125,7 @@ test("auto skips gated workers, budgets classic discovery, and never replays or 
         await integration.initializeCatalog();
         const result = await integration.provider.streamSimple(integration.provider.getModels()[0]!,
           normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] }),
-          { apiKey: "synthetic-key", timeoutMs: 900, maxRetries: 3 }).result();
+          { apiKey: "synthetic-key", timeoutMs: 60000, maxRetries: 3 }).result();
         assert.equal(result.stopReason, "error");
         assert.equal(discoveries, id === "glm-5-3" ? 2 : 0);
         const allowed = policy === "trust-provider-and-host";
@@ -130,7 +133,7 @@ test("auto skips gated workers, budgets classic discovery, and never replays or 
         assert.equal(sends, allowed ? 1 : 0);
       }
     }
-  } finally { globalThis.fetch = original; }
+  } finally { globalThis.fetch = original; AbortSignal.timeout = timeout; }
 });
 
 test("the router route sends once through the provider without the Tinfoil SDK", async () => {

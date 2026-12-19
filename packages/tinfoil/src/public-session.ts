@@ -1,6 +1,6 @@
 import { randomInt } from "node:crypto";
 import { connect as netConnect } from "node:net";
-import { assessRoute, compareRoutes, parsePolicy, RouteRejection, TeeError, type SecurityPolicy, type PublicBuildProfile, type SdkTransport } from "pi-tee-core";
+import { assessRoute, compareRoutes, parsePolicy, withAbort, RouteRejection, TeeError, type SecurityPolicy, type PublicBuildProfile, type SdkTransport } from "pi-tee-core";
 import { openEncryptedWorkerTransport } from "./direct.js";
 import { PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, PUBLIC_BUILD_PROFILE_ID } from "./public-policy.js";
 import { appraiseWorker } from "./worker-appraisal.js";
@@ -25,8 +25,12 @@ const reusable = new Map<string, { host: string; keys: WorkerKeys }>();
 function isPublicModel(model: string) { return WORKER_MODELS.includes(model); }
 
 type WorkerKeys = Awaited<ReturnType<typeof appraiseWorker>>;
-type SelectionDeps = {
+export type WorkerSelection = {
   dispatch: boolean;
+  budget?: { signal: AbortSignal; deadline: number };
+};
+
+type SelectionDeps = WorkerSelection & {
   discover: (model: string, signal: AbortSignal) => Promise<string[]>;
   reachable: (hosts: string[], signal: AbortSignal) => Promise<string[]>;
   appraise: (model: string, host: string, signal: AbortSignal) => Promise<WorkerKeys>;
@@ -72,7 +76,12 @@ function probe(host: string, signal: AbortSignal): Promise<boolean> {
 }
 
 /** `scope` names the route; without it, every call appraises afresh. */
-export async function selectPublicWorker(model: string, signal: AbortSignal, deps: Partial<SelectionDeps> = {}, policy: SecurityPolicy = parsePolicy(), scope?: string) {
+export async function selectPublicWorker(model: string, parent: AbortSignal, deps: Partial<SelectionDeps> = {}, policy: SecurityPolicy = parsePolicy(), scope?: string) {
+  const { budget } = deps;
+  const signal = budget ? AbortSignal.any([parent, budget.signal]) : parent;
+  const outOfTime = () => budget && (budget.signal.aborted || performance.now() >= budget.deadline);
+  parent.throwIfAborted();
+  if (outOfTime()) throw new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
   const reuseKey = scope !== undefined && policy.appraisal === "reuse" ? JSON.stringify([scope, model, { ...policy, warnings: undefined }]) : undefined;
   // The selection is leased to one dispatch. Settling it complete makes it
   // reusable; anything else, or never settling, leaves it out of the cache.
@@ -116,31 +125,45 @@ export async function selectPublicWorker(model: string, signal: AbortSignal, dep
   // reachability never authorize one, and a failure relaxes nothing for the next.
   let rejection: TeeError | undefined;
   let unavailable: TeeError | undefined;
-  let best: { host: string; keys: WorkerKeys } | undefined;
+  // At most eight. Keep runners-up: a stronger worker can expire while
+  // another is being appraised, even when both qualified at the time.
+  const qualified: { host: string; keys: WorkerKeys }[] = [];
   let bestRejected: WorkerKeys["security"] | undefined;
   for (const host of candidates.slice(0, MAX_WORKER_ATTEMPTS)) {
-    signal.throwIfAborted();
+    parent.throwIfAborted();
+    if (outOfTime()) break;
     try {
-      const keys = await appraise(model, host, signal);
+      const keys = await withAbort(appraise(model, host, signal), signal);
+      parent.throwIfAborted();
+      if (outOfTime()) break;
       if (!assessRoute(policy, keys.security).accepted) {
         if (!bestRejected || compareRoutes(keys.security, bestRejected) < 0) bestRejected = keys.security;
         throw new RouteRejection(keys.security);
       }
-      if (!best || compareRoutes(keys.security, best.keys.security) < 0) best = { host, keys };
+      if (!Number.isSafeInteger(keys.publicBuild.expiresAt) || keys.publicBuild.expiresAt <= Date.now()) {
+        throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
+      }
+      qualified.push({ host, keys });
       // G3 is the best possible reported GPU level when appraisal is unchecked.
       if (keys.security.host === 1 && (keys.security.gpu === 1 || policy.gpu === "unchecked")) break;
     } catch (error) {
-      signal.throwIfAborted();
+      parent.throwIfAborted();
+      if (outOfTime()) break;
       if (lastHealthy.get(model) === host) lastHealthy.delete(model);
       // Report a verification failure in preference to unreachable workers.
       if (error instanceof TeeError && error.code !== "TEE_ATTESTATION_REJECTED" && error.code !== "TEE_PUBLIC_ARTIFACT_UNAVAILABLE") rejection ??= error;
       else if (error instanceof TeeError && error.code === "TEE_PUBLIC_ARTIFACT_UNAVAILABLE") unavailable = error;
     }
   }
+  parent.throwIfAborted();
+  const now = Date.now();
+  const best = qualified.filter(candidate => candidate.keys.publicBuild.expiresAt > now)
+    .sort((a, b) => compareRoutes(a.keys.security, b.keys.security))[0];
   if (best) {
     lastHealthy.set(model, best.host);
     return { ...best, settle: lease(best) };
   }
+  if (qualified.length) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
   throw (bestRejected && new RouteRejection(bestRejected)) ?? rejection ?? unavailable ?? new TeeError("TEE_PUBLIC_BUILD_DEPLOYMENT_UNAVAILABLE");
 }
 
@@ -182,9 +205,9 @@ export function reuseAfterCompleteResponse(signal: AbortSignal, transport: SdkTr
     } };
 }
 
-export async function openRatedPublicWorkerTransport(signal: AbortSignal, model: string, policy: SecurityPolicy, selection = { signal, dispatch: false }) {
+export async function openRatedPublicWorkerTransport(signal: AbortSignal, model: string, policy: SecurityPolicy, selection: WorkerSelection = { dispatch: false }) {
   if (!isPublicModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
-  const { host, keys, settle } = await selectPublicWorker(model, selection.signal, { dispatch: selection.dispatch }, policy, "tinfoil-direct");
+  const { host, keys, settle } = await selectPublicWorker(model, signal, selection, policy, "tinfoil-direct");
   const { platform: _platform, gpus: _gpus, ...admission } = keys.publicBuild;
   return {
     security: keys.security,

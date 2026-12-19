@@ -3,7 +3,7 @@ import { withAbort, fetchUpstream, readBoundedBody, record, RouteRejection, TeeE
 import { classicRepo, workerProject, V3_DISPATCH_ENABLED, WORKER_MODELS } from "./worker-profile.js";
 import { openEncryptedGatewayTransport, TINFOIL_GATEWAY_BASE_URL } from "./direct.js";
 import { appraiseWorker, WORKER_HOST } from "./worker-appraisal.js";
-import { reuseAfterCompleteResponse, selectPublicWorker } from "./public-session.js";
+import { reuseAfterCompleteResponse, selectPublicWorker, type WorkerSelection } from "./public-session.js";
 import { PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, PUBLIC_BUILD_PROFILE_ID } from "./public-policy.js";
 
 export const GATEWAY_LIMITATIONS = [
@@ -41,11 +41,12 @@ async function gatewayCandidates(model: string, signal: AbortSignal, fetch = glo
 export async function openRatedGatewayTransport(signal: AbortSignal, model: string, policy: SecurityPolicy,
   appraise = (model: string, host: string, signal: AbortSignal, expectedV3: boolean) => appraiseWorker({ model, host, expectedV3,
     signal: AbortSignal.any([signal, AbortSignal.timeout(120000)]), policy, attestationRelay: "inference-gateway.tinfoil.sh" }),
-  selection = { signal, dispatch: false },
+  selection: WorkerSelection = { dispatch: false },
 ) {
   if (!gatewayModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
   let expectedV3 = false;
-  const { host, keys, settle } = await selectPublicWorker(model, selection.signal, {
+  const { host, keys, settle } = await selectPublicWorker(model, signal, {
+    ...selection,
     discover: async (model, signal) => {
       const candidates = await gatewayCandidates(model, signal);
       expectedV3 = candidates.v3;

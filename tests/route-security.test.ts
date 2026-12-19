@@ -6,6 +6,7 @@ import { RouteRejection, assessRoute, compareRoutes, weakestRoute, type RouteSec
 import { parsePolicy } from "../packages/core/src/policy.js";
 import { TeeError } from "../packages/core/src/policy.js";
 import { createTeeProvider as createCompiledTeeProvider, formatProviderReport } from "pi-tee-core";
+import { selectPublicWorker } from "../packages/tinfoil/src/public-session.js";
 import { openRatedGatewayTransport } from "../packages/tinfoil/src/gateway.js";
 
 const model: Model<"openai-completions"> = { id: "m", provider: "test", name: "M", api: "openai-completions", baseUrl: "https://test.example/v1", reasoning: false, input: ["text"], contextWindow: 8192, maxTokens: 512, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
@@ -93,6 +94,99 @@ test("native dispatch appraises qualifying routes and sends the prompt only to t
   assert.deepEqual(sends, ["tinfoil-direct"]);
   assert.deepEqual(closed.sort(), ["near-direct", "tinfoil-direct", "tinfoil-router"]);
   assert.match(integration.getReport().routeDecisions!.find(r => r.picked)?.reason ?? "", /code/);
+});
+
+test("local selection expiry keeps qualified keys for one send, not a late worker or the router", async () => {
+  for (const id of ["tinfoil-direct", "tinfoil-gateway"]) {
+    for (const policy of ["trust-provider-and-host", "public-builds-trust-host,egress=metadata"]) {
+      for (const outcome of ["error", "budget", "late", "delayed-timer", "abort", "caller-timeout", "both", "expired", "runner-up"]) {
+        const caller = new AbortController(), budget = new AbortController();
+        const share = { signal: budget.signal, deadline: performance.now() + 60000 };
+        const sent: string[] = [];
+        let attempts = 0;
+        const first = Date.now(), expiresAt = first + 60000;
+        let now = first;
+        const original = Date.now;
+        Date.now = () => now;
+        try {
+          const transport = (name: string) => ({ fetch: async () => {
+            sent.push(name);
+            return new Response("", { status: 422 });
+          } });
+          const integration = createCompiledTeeProvider({
+            id: "test", name: "Test", baseUrl: model.baseUrl, apiKeyEnv: "TEST_KEY", policy,
+            parseCatalog: () => [model], catalogFetch: async () => Response.json({}), assumptions: [],
+            openSdkTransport: async () => { throw Error("no legacy transport"); },
+            routes: [{ id, potential: { ...direct, route: id }, openSession: async ({ signal, policy }) => {
+              const selected = await selectPublicWorker("glm-5-3", signal, {
+                budget: share,
+                discover: async () => ["a", "b", "c"], reachable: async hosts => hosts,
+                appraise: async (_model, host, selection) => {
+                  const n = ++attempts;
+                  const worker = (h: 1 | 2, gpu: 1 | 3, expiry: number) => ({
+                    security: { ...direct, route: id, host: h, gpu }, tls: host, hpke: host,
+                    publicBuild: { checkedAt: first, expiresAt: expiry } as any,
+                  });
+                  if (n === 1) return worker(2, outcome === "runner-up" ? 1 : 3, expiresAt);
+                  if (outcome === "runner-up" && n === 2) return worker(2, 3, expiresAt + 10000);
+                  if (outcome === "error") throw new Error("unavailable");
+                  if (outcome === "expired" || outcome === "runner-up") now = expiresAt;
+                  if (outcome === "delayed-timer") {
+                    share.deadline = performance.now();
+                    return worker(1, 1, expiresAt + 10000);
+                  }
+                  if (outcome !== "abort" && outcome !== "caller-timeout") budget.abort(new DOMException("local", "TimeoutError"));
+                  if (outcome === "abort" || outcome === "both") caller.abort();
+                  if (outcome === "caller-timeout") caller.abort(new DOMException("caller", "TimeoutError"));
+                  if (outcome === "late") return worker(1, 1, expiresAt + 10000);
+                  selection.throwIfAborted();
+                  throw Error("selection should have been aborted");
+                },
+              }, policy, id);
+              const expiry = selected.keys.publicBuild.expiresAt;
+              return { security: selected.keys.security, transport: transport(id + ":" + expiry) };
+            } }, { id: router.route, potential: router, openSession: async () => ({ security: router, transport: transport("router") }) }],
+          });
+          await integration.initializeCatalog();
+          const result = await integration.provider.streamSimple(model, normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] }),
+            { signal: caller.signal, apiKey: "synthetic-key", maxRetries: 3 }).result();
+          const cancelled = ["abort", "caller-timeout", "both"].includes(outcome);
+          assert.equal(result.stopReason, cancelled ? "aborted" : "error", outcome);
+          const expected = cancelled ? [] : outcome === "expired" ? (policy === "trust-provider-and-host" ? ["router"] : [])
+            : [id + ":" + (outcome === "runner-up" ? expiresAt + 10000 : expiresAt)];
+          assert.deepEqual(sent, expected, id + " " + policy + " " + outcome);
+          assert.equal(attempts, outcome === "error" || outcome === "runner-up" ? 3 : 2);
+        } finally { Date.now = original; }
+      }
+    }
+  }
+});
+
+test("an expired route cannot displace a still-valid worker at final ranking", async () => {
+  const sent: string[] = [], disposed: string[] = [];
+  let expire = false;
+  const integration = createTeeProvider({
+    id: "test", name: "Test", baseUrl: model.baseUrl, apiKeyEnv: "TEST_KEY", policy: "trust-provider-and-host",
+    parseCatalog: () => [model], catalogFetch: async () => Response.json({}), assumptions: [],
+    openSdkTransport: async () => { throw Error(); },
+    routes: [direct, { ...genoa, route: "tinfoil-gateway" }].map(security => ({
+      id: security.route, potential: security,
+      openSession: async () => {
+        if (security !== direct) expire = true;
+        return { security, transport: {
+          get expiresAt() { return security === direct && expire ? Date.now() : Date.now() + 60000; },
+          dispose: () => { disposed.push(security.route); },
+          fetch: async () => { sent.push(security.route); return new Response("", { status: 422 }); },
+        } };
+      },
+    })),
+  });
+  await integration.initializeCatalog();
+  await integration.provider.streamSimple(model, normalizeContext({ messages: [{ role: "user", content: "synthetic", timestamp: 1 }] }),
+    { apiKey: "synthetic-key" }).result();
+  assert.deepEqual(sent, ["tinfoil-gateway"]);
+  assert.deepEqual(disposed.sort(), ["tinfoil-direct", "tinfoil-gateway"]);
+  assert.equal(integration.getReport().routeDecisions?.find(d => d.route === direct.route)?.accepted, false);
 });
 
 test("an expired rated session cannot send a prompt", async () => {
