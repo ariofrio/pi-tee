@@ -4,7 +4,7 @@ import {
   type AssistantMessageEventStream, type Model, type Provider, type SimpleStreamOptions,
 } from "@earendil-works/pi-ai/compat";
 import { describeUpstream, parsePolicy, resolveModelVisibility, resolvePolicy, TeeError, upstreamFailure, type SecurityPolicy, type ModelVisibility, type PolicyMode, type UpstreamCause } from "./policy.js";
-import { attainable, beginAssessment, type EvidencePlan } from "./evidence.js";
+import { attainable, beginAssessment, markCheckedOnly, type EvidencePlan } from "./evidence.js";
 import { assessRoute, compareRoutes, thresholdFailures, RouteFailure, RouteRejection, ROUTE_AXES, type RouteSecurity, type RouteDecision } from "./security.js";
 import { entries } from "./catalog.js";
 import { guardChatFetch, isNetworkFailure, readBoundedBody } from "./transport.js";
@@ -194,6 +194,7 @@ function preflight(route: TeeRouteDefinition, policy: SecurityPolicy) {
 const assessedRejections = new WeakMap<AbortSignal, { error: RouteRejection; security: RouteSecurity }>();
 function policyRejection(signal: AbortSignal, security: RouteSecurity) {
   const error = new RouteRejection(security);
+  if (security.requiresLocalGpuAppraisal) markCheckedOnly(error);
   assessedRejections.set(signal, { error, security: structuredClone(security) });
   return error;
 }
@@ -678,18 +679,23 @@ export function createTeeProvider(definition: ProviderDefinition) {
               throw error;
             });
           try {
-            signal.throwIfAborted();
-            assessment.validate(session);
-            if (session.security.route !== route.id) throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
-            checkAdmission(session.admission, model);
-            checkEndpoint(session.transport.baseUrl ?? definition.baseUrl);
-            if (expired(session.transport)) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
-            if (!evaluateSession(route, policy, session.security).accepted) {
-              if (route.plan) throw policyRejection(signal, session.security);
-              throw new RouteRejection(session.security);
-            }
-            return { security: structuredClone(session.security), checkedAt: session.admission?.checkedAt ?? Date.now() };
-          } finally { session.transport.dispose?.(); }
+            try {
+              signal.throwIfAborted();
+              assessment.validate(session);
+              if (session.security.route !== route.id) throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
+              checkAdmission(session.admission, model);
+              checkEndpoint(session.transport.baseUrl ?? definition.baseUrl);
+              if (expired(session.transport)) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
+              if (!evaluateSession(route, policy, session.security).accepted) {
+                if (route.plan) throw policyRejection(signal, session.security);
+                throw new RouteRejection(session.security);
+              }
+              return { security: structuredClone(session.security), checkedAt: session.admission?.checkedAt ?? Date.now() };
+            } finally { session.transport.dispose?.(); }
+          } catch (error) {
+            if (session.security?.requiresLocalGpuAppraisal === true) markCheckedOnly(error);
+            throw error;
+          }
         },
       }));
       return { modelIds, routes };

@@ -37,6 +37,17 @@ function cachedWitness(value: any): Witness | undefined {
   return { tag: value.tag, digest: value.digest, source, attestations: value.attestations, blob: value.blob };
 }
 
+// Negative filter only. The inspected profile requires one fixed image.
+// Never authorize, cache or build a URL from an unverified source field.
+function differentImage(blob: Buffer, expected: string): boolean {
+  try {
+    const containers = parse(blob)?.containers;
+    if (!Array.isArray(containers) || containers.length !== 1) return false;
+    const ref = containers[0]?.image;
+    return typeof ref === "string" && ref !== `ghcr.io/${image}@sha256:${expected}`;
+  } catch { return false; }
+}
+
 function requireValue(condition: unknown, code = rejected): asserts condition {
   if (!condition) throw new TeeError(code);
 }
@@ -205,11 +216,18 @@ export async function verifyV3Artifacts(options: {
       return true;
     });
     // A release can witness the complete config without having built its engine.
-    let last: unknown;
+    // Keep the most informative rejection from this search, not a later
+    // missing file. Never promote a stale cached hint to a final verdict.
+    let last: TeeError | undefined;
+    let incompatible = false;
     for (const { name, commit: { sha } } of eligible.slice(0, 8)) {
       signal.throwIfAborted();
       try {
         const blob = await get(`https://raw.githubusercontent.com/${INFERENCE_REPO}/${sha}/model-configs/${model}${hints.variant}.json`, { limit: 1 << 20 });
+        if (differentImage(blob, hints.imageDigest)) {
+          incompatible = true;
+          continue;
+        }
         const id = sha256(await registry("manifests", name));
         const tree = await source(INFERENCE_REPO, sha);
         const attestations = await get(`${api}/attestations/sha256:${id}?per_page=100`);
@@ -224,10 +242,10 @@ export async function verifyV3Artifacts(options: {
         signal.throwIfAborted();
         if (!(err instanceof TeeError) || err instanceof RestBackoff || (!retryable.includes(err.code) && err.code !== failure) ||
             err.upstream?.status === 403 || err.upstream?.status === 429) throw err;
-        last = err;
+        if (!last || retryable.indexOf(err.code) > retryable.indexOf(last.code)) last = err;
       }
     }
-    throw last ?? new TeeError(failure);
+    throw last ?? new TeeError(incompatible ? "TEE_CONFIG_WITNESS_UNAVAILABLE" : failure);
   } catch (err) {
     signal.throwIfAborted();
     if (err instanceof TeeError) throw err;

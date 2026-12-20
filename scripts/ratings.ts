@@ -72,7 +72,7 @@ function levels(security: RouteSecurity) {
 
 function evidence(version: 1 | 2, security?: RouteSecurity, error?: unknown) {
   if (version === 1) return {};
-  const stage = failureStage(error);
+  const stage = failureStage(error)?.stage;
   const gate = error instanceof EligibilityFailure ? error.gate : undefined;
   const blocked = gate === "profile" || gate === "suite" || gate === "runtime" || gate === "route" || gate === "mode" ? gate :
     error instanceof ModelUnavailable ? "model" : error instanceof TeeError && error.code === "TEE_API_KEY_REQUIRED" ? "credential" :

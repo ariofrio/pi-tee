@@ -82,6 +82,52 @@ test("a failed witness never poisons a later appraisal through the same delivery
   assert.equal(verified, 3);
 });
 
+test("incompatible source images cost no release lookups and cannot mask a matching candidate's verifier error", async () => {
+  const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+  const manifest = JSON.stringify({ config: { digest: "sha256:" + sha("config") } });
+  const imageDigest = sha(manifest), configDigest = sha("measured"), nonce = "f".repeat(64);
+  const tags = Array.from({ length: 9 }, (_, i) => ({ name: "v1.0." + (9 - i), commit: { sha: String(i).repeat(40) } }));
+  for (const [match, tail] of [[-1], [0], [7], [8], [0, 404], [0, 503], [0, 429], [0, 403], [0, "malformed"]] as const) {
+    let raw = 0, rest = 0, checked = 0, releases = 0;
+    const evidenceFetch: typeof fetch = async input => {
+      const url = new URL(String(input)), path = url.pathname;
+      if (url.hostname === "raw.githubusercontent.com") {
+        const id = raw++ === match ? imageDigest : sha("another");
+        if (raw === 8 && tail === "malformed") return new Response("broken");
+        if (raw === 8 && typeof tail === "number") return new Response(null, { status: tail });
+        return Response.json({ containers: [{ image: "ghcr.io/tinfoilsh/inference/vllm@sha256:" + id }] });
+      }
+      if (url.hostname === "api.github.com") rest++;
+      if (path.endsWith("/tags")) return Response.json(tags);
+      if (path.includes("/git/commits/")) return Response.json({ tree: { sha: "b".repeat(40) } });
+      if (path.includes("/git/trees/") || path.includes("/attestations/")) return Response.json({});
+      if (path === "/token") return Response.json({ token: "synthetic" });
+      if (path.includes("/manifests/")) {
+        if (path.includes("/manifests/v")) releases++;
+        return new Response(manifest);
+      }
+      if (path.includes("/blobs/")) return new Response("config");
+      if (path.endsWith(".vmlinuz")) return new Response("kernel");
+      if (path.endsWith(".igvm")) return new Response("image");
+      throw Error("unexpected URL");
+    };
+    const helper: typeof runWorkerV3Helper = async (text, inspect) => {
+      if (inspect) return { code: 0, stdout: JSON.stringify({ model, platform: "tdx", imageDigest, configDigest, variant: "",
+        engineCommit: "a".repeat(40), guestCommit: "c".repeat(40), guestTag: "v1.2.3+gpu", kernelDigest: sha("kernel"), igvmDigest: sha("image") }) };
+      checked++;
+      const ok = JSON.parse(text).witness.tag === tags[match]?.name;
+      return { code: 1, stdout: ok ? "TEE_GUEST_SOURCE_REJECTED" : "TEE_RUNTIME_CONFIG_REJECTED" };
+    };
+    const possible = match >= 0 && match < 8;
+    await assert.rejects(verifyV3Artifacts({ model, nonce, raw: JSON.stringify({ challenge: { nonce } }),
+      signal: AbortSignal.timeout(5000), allowOutdated: false, evidenceFetch }, helper),
+      tail === 429 || tail === 403 ? /TEE_PUBLIC_ARTIFACT_UNAVAILABLE/ :
+        possible ? /TEE_GUEST_SOURCE_REJECTED/ : /TEE_CONFIG_WITNESS_UNAVAILABLE/);
+    assert.deepEqual([raw, rest, releases, checked], tail === "malformed" ? [8, 11, 2, 2] :
+      possible ? [8, 8, 1, 1] : [8, 5, 0, 0]);
+  }
+});
+
 test("both v3 helper modes enforce the strict WASI input boundary", async () => {
   for (const inspect of [false, true]) {
     const result = await runWorkerV3Helper('{"model":"sample","model":"other","envelope":{"unknown":"sensitive"}}', inspect, AbortSignal.timeout(30000));

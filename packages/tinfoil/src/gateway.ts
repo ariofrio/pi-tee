@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { withAbort, fetchUpstream, readBoundedBody, record, RouteRejection, TeeError, type SecurityPolicy } from "pi-tee-core";
+import { markCheckedOnly, withAbort, fetchUpstream, readBoundedBody, record, RouteRejection, TeeError, type SecurityPolicy } from "pi-tee-core";
 import { classicRepo, workerProject, requireV3Gateway, WORKER_MODELS } from "./worker-profile.js";
 import { openEncryptedGatewayTransport, TINFOIL_GATEWAY_BASE_URL } from "./direct.js";
 import { MAX_REPLICA_PICKS, REPLICA_ENDPOINT, REPLICA_SEAL } from "./replica.js";
@@ -43,7 +43,11 @@ async function gatewayCandidates(model: string, signal: AbortSignal, fetch = glo
 }
 
 export async function openRatedGatewayTransport(...args: Parameters<typeof appraiseGatewayCandidates>) {
-  return openBestWorker(await appraiseGatewayCandidates(...args));
+  const candidates = await appraiseGatewayCandidates(...args);
+  return openBestWorker(candidates).catch(error => {
+    if (candidates.length && candidates.every(c => c.security.requiresLocalGpuAppraisal)) markCheckedOnly(error);
+    throw error;
+  });
 }
 
 export async function appraiseGatewayCandidates(signal: AbortSignal, model: string, policy: SecurityPolicy,
@@ -53,7 +57,8 @@ export async function appraiseGatewayCandidates(signal: AbortSignal, model: stri
 ) {
   if (!gatewayModel(model)) throw new TeeError("TEE_MODEL_UNAVAILABLE");
   const dispatch = selection.dispatch === true;
-  if (!classicRepo(model, true) || selection.requiredGeneration === "v3") requireV3Gateway(model, policy, dispatch);
+  let checkedOnly = !classicRepo(model, true) || selection.requiredGeneration === "v3";
+  if (checkedOnly) requireV3Gateway(model, policy, dispatch);
   const workers = await collectPublicWorkers(model, signal, {
     ...selection,
     discover: async (model, signal) => {
@@ -62,12 +67,15 @@ export async function appraiseGatewayCandidates(signal: AbortSignal, model: stri
       // v3 worker by host or fall back to host selection on failure.
       if (!candidates.v3) return candidates.hosts;
       if (selection.requiredGeneration === "classic") throw new TeeError("TEE_ENVELOPE_REJECTED");
+      checkedOnly = true;
       return gatewayReplicas(model, policy, dispatch);
     },
     reachable: async hosts => hosts,
     appraise: (model, host, signal) => appraise(model, host, signal, false),
   }, policy, "tinfoil-gateway").catch(error => {
-    if (error instanceof RouteRejection) throw new RouteRejection({ ...error.security, route: "tinfoil-gateway" });
+    if (error instanceof RouteRejection) error = new RouteRejection({ ...error.security, route: "tinfoil-gateway" });
+    // Include discovery and deadline failures synthesized outside the picker.
+    if (checkedOnly) markCheckedOnly(error);
     throw error;
   });
   return workers.map(worker => deferWorker(signal, worker, {

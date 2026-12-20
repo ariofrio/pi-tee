@@ -53,6 +53,7 @@ export async function runWorkerV3Helper(text: string, inspect: boolean) {
   const input = JSON.parse(text);
   if (input.model !== model || input.nonce !== calls.nonces.at(-1)) throw Error();
   if (inspect) calls.checks.push(input.allowOutdated);
+  if (level === "config") return { code: 1, stdout: "TEE_RUNTIME_CONFIG_REJECTED" };
   if (level === "h2" && !input.allowOutdated) return { code: 1, stdout: "TEE_CPU_POLICY_REJECTED" };
   return { code: 0, stdout: JSON.stringify({ model, platform: "tdx", machinePolicy: "tdx-test-prod", variant: "",
     guestTag: "v1.2.3+gpu", kernelDigest: sha("kernel"), igvmDigest: sha("image"), platformDigest: sha("platform"),

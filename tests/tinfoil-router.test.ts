@@ -65,6 +65,26 @@ test("router appraisal uses a fresh nonce per dispatch and admits only the route
   }
 });
 
+test("router CPU policy failure reports the attempted check without inventing worker floors", async () => {
+  const { assessmentDetails, failureStage, TeeError: CoreError } = await import("pi-tee-core");
+  const { deps } = await seams();
+  const invalid = await seams({ hostLevel: 3 });
+  await assert.rejects(appraiseRouter({ signal: AbortSignal.timeout(10000), policy, ...invalid.deps }),
+    error => failureStage(error)?.stage === "cpuPolicy");
+  for (const code of ["TEE_CPU_POLICY_REJECTED", "TEE_PUBLIC_ARTIFACT_UNAVAILABLE"]) {
+    await assert.rejects(appraiseRouter({ signal: AbortSignal.timeout(10000), policy, ...deps,
+      verifyArtifacts: async () => { throw new CoreError(code); } }), error => {
+      const cpu = code === "TEE_CPU_POLICY_REJECTED";
+      assert.equal(failureStage(error)?.stage, cpu ? "cpuPolicy" : undefined);
+      const axes = assessmentDetails(undefined, error);
+      assert.equal(axes.H.criteria.cpuPolicy, cpu ? "failed" : "unverified");
+      assert.equal(axes.H.criteria.hostFloors, "unverified");
+      assert.equal(axes.H.level, null);
+      return true;
+    });
+  }
+});
+
 test("dev-labelled router component at H2 never raises the route above H3", async () => {
   const { deps } = await seams({ machinePolicy: "amd-genoa-dev" });
   const { security } = await appraiseRouter({ signal: AbortSignal.timeout(10000), policy, ...deps });

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { bindAssessment, deriveSecurity, evidencePlan, fetchUpstream, parsePolicy, readBoundedBody, TeeError, type RouteSecurity, type SdkTransport, type SecurityPolicy } from "pi-tee-core";
+import { bindAssessment, deriveSecurity, recordFailure, evidencePlan, fetchUpstream, parsePolicy, readBoundedBody, TeeError, type RouteSecurity, type SdkTransport, type SecurityPolicy } from "pi-tee-core";
 import { TINFOIL_BASE_URL } from "./catalog.js";
 import { openEncryptedWorkerTransport } from "./direct.js";
 import { verifyPublicBuildArtifacts } from "./public-build.js";
@@ -19,7 +19,13 @@ export const ROUTER_CHECKS = evidencePlan({ anchor: "router", required: ["compon
 
 export type RouterSeams = { evidenceFetch?: typeof globalThis.fetch; verifyArtifacts?: typeof verifyPublicBuildArtifacts; wireFetch?: typeof globalThis.fetch };
 
-function requireCondition(ok: unknown, code: string): asserts ok { if (!ok) throw new TeeError(code); }
+function reject(error: unknown): never {
+  if (error instanceof TeeError && error.code === "TEE_CPU_POLICY_REJECTED" && !error.cause && !error.upstream)
+    recordFailure(error, "cpuPolicy", false);
+  throw error;
+}
+
+function requireCondition(ok: unknown, code: string): asserts ok { if (!ok) reject(new TeeError(code)); }
 
 /**
  * Fresh appraisal of the router: CPU report, AMD/Intel collateral and
@@ -37,7 +43,7 @@ export async function appraiseRouter(options: { signal: AbortSignal; policy?: Se
   const policy = options.policy ?? parsePolicy();
   const build = await (options.verifyArtifacts ?? verifyPublicBuildArtifacts)({
     raw, nonce, signal, repo: ROUTER_REPO, evidenceFetch: options.evidenceFetch, allowOutdated: policy.host !== "current", role: "router",
-  });
+  }).catch(reject);
   requireCondition(build.repo === ROUTER_REPO && (build.platform === "tdx" || build.platform === "sev-snp"), "TEE_PUBLIC_BUILD_REJECTED");
   requireCondition(typeof build.machinePolicy === "string" && /^[a-z0-9][a-z0-9-]{0,62}-(prod|dev)$/.test(build.machinePolicy) &&
     (build.platform === "sev-snp" || build.machinePolicy.endsWith("-prod")), "TEE_CPU_POLICY_REJECTED");

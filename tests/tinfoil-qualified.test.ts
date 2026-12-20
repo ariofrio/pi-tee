@@ -81,6 +81,30 @@ const options = { apiKey: "synthetic", maxRetries: 5 };
       assert.equal(calls.nonces.length, before + 3);
       assert.equal(calls.sends.length, sent);
     }
+    for (const version of [1, 2] as const) {
+      const backup = globalThis.fetch;
+      const start = calls.nonces.length;
+      globalThis.fetch = async () => Response.json({});
+      try {
+        const [bad] = (await ratingsReport([createTinfoilProvider({ route: "gateway", catalogFetch: catalog(full[0]!) })],
+          () => "synthetic", "test", version)).rows;
+        assert.equal(bad?.error?.code, "TEE_WORKER_DISCOVERY_UNAVAILABLE");
+        assert.equal(bad?.attempts.length, 1);
+        assert.equal(bad?.policy, checked);
+        assert.equal(calls.nonces.length, start);
+      } finally { globalThis.fetch = backup; }
+      const before = calls.nonces.length;
+      levels.push("config");
+      const [row] = (await ratingsReport([createTinfoilProvider({ route: "gateway", catalogFetch: catalog(full[0]!) })],
+        () => "synthetic", "test", version)).rows;
+      assert.equal(row?.error?.code, "TEE_RUNTIME_CONFIG_REJECTED");
+      assert.equal(row?.policy, checked);
+      assert.equal(row?.attempts.length, 1);
+      assert.equal(row?.levels, null);
+      assert.equal(row?.evidence?.appraisal, version === 2 ? "incomplete" : undefined);
+      assert.equal(calls.nonces.length - before, 1);
+      assert.equal(calls.sends.length, 0);
+    }
     for (const [verdict, count] of [["h2", 8], ["g2", 8], ["g3", 1]] as const) {
       const before = calls.nonces.length;
       levels.push(...Array(count).fill(verdict));

@@ -100,6 +100,26 @@ test("an unclassified verifier interruption does not mean checks were skipped or
   assert.equal(row?.levels, null);
 });
 
+test("checked-only expiry after handoff cannot be replaced by an unchecked sample", async () => {
+  for (const failure of ["proof", "admission", "transport", "dispose"]) for (const version of [1, 2] as const) {
+    let calls = 0;
+    const app = setup([{ id: identity.route, plan: worker, openSession: async () => {
+      calls++;
+      const security = deriveSecurity(worker, { ...identity, requiresLocalGpuAppraisal: true },
+        { ...verified, expiresAt: failure === "proof" ? 1 : undefined });
+      return bindAssessment({ security, admission: failure === "admission" ? {} as never : undefined,
+        transport: { fetch, expiresAt: failure === "transport" ? 0 : Date.now() + 10000,
+          dispose() { if (failure === "dispose") throw new TeeError("TEE_PUBLIC_SESSION_REJECTED"); } } });
+    } }]);
+    const [row] = (await ratingsReport([app], () => key, commit, version)).rows;
+    assert.equal(row?.error?.code, "TEE_PUBLIC_SESSION_REJECTED");
+    assert.equal(row?.levels, null);
+    assert.equal(row?.attempts.length, 1);
+    assert.equal(calls, 1);
+    assert.equal(row?.evidence?.appraisal, version === 2 ? "incomplete" : undefined);
+  }
+});
+
 test("a fresh transport cannot extend an expired assessment or make it reportable", async () => {
   for (const gpu of [1, 3] as const) {
     const app = setup([{ id: identity.route, plan: worker, openSession: async () => bindAssessment({

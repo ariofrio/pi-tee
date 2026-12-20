@@ -148,10 +148,14 @@ export function beginAssessment(plan: EvidencePlan | undefined, model: string, l
 // Failure stages are recorded at verifier boundaries, never inferred from
 // arbitrary messages or promoted to positive evidence.
 type Stage = "cpuPolicy" | "inventory" | "devicePolicy" | "deviceVerifier";
-const failures = new WeakMap<Error, { stage: Stage; checkedOnly: boolean }>();
+const failures = new WeakMap<Error, { stage?: Stage; checkedOnly: boolean }>();
 export function recordFailure<T extends Error>(error: T, stage: Stage, checkedOnly: boolean): T {
   failures.set(error, Object.freeze({ stage, checkedOnly }));
   return error;
+}
+/** An interrupted check may have a mandatory sampling mode but no verdict. */
+export function markCheckedOnly(error: unknown) {
+  if (error instanceof Error) failures.set(error, Object.freeze({ ...failures.get(error), checkedOnly: true }));
 }
 export function failureStage(error: unknown) {
   return error instanceof Error ? failures.get(error) : undefined;
@@ -202,11 +206,11 @@ export function deriveSecurity(plan: EvidencePlan,
 
 /** The report never copies observed strings, raw proofs or provider-supplied keys. */
 export function assessmentDetails(security?: RouteSecurity, error?: unknown) {
-  const failure = failureStage(error);
+  const failure = failureStage(error)?.stage;
   const absent = error === undefined || failure ? "not_checked" : "unverified";
   const level = (n: number | undefined, max = 3) => n !== undefined && Number.isInteger(n) && n >= 1 && n <= max ? n : null;
   function check(name: keyof Criteria): Status {
-    if (!security && failure) return partial(failure.stage, name);
+    if (!security && failure) return partial(failure, name);
     const status = security?.evidence?.[name];
     switch (status) {
       case "verified": case "unverified": case "unsupported": case "not_checked": case "not_applicable": case "failed": return status;
