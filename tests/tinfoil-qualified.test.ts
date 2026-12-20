@@ -69,7 +69,10 @@ const options = { apiKey: "synthetic", maxRetries: 5 };
       const before = calls.nonces.length, sent = calls.sends.length;
       levels.push("h2", "g2", "ok");
       const [row] = (await ratingsReport([createTinfoilProvider({ route: "gateway", catalogFetch: catalog(id) })],
-        () => "synthetic", "test")).rows;
+        () => "synthetic", "test", 2)).rows;
+      assert.equal(row?.evidence?.axes.G.criteria.devicePolicy, "verified");
+      assert.equal(row?.evidence?.axes.G.criteria.servingInventory, "verified");
+      assert.equal(row?.evidence?.eligibility.generation, "v3");
       assert.equal(row?.policy, checked);
       assert.equal(row?.tier1, true);
       assert.equal(row?.mostPermissivePolicy, checked);
@@ -77,6 +80,21 @@ const options = { apiKey: "synthetic", maxRetries: 5 };
       assert.deepEqual(row?.levels, { A: 1, H: 1, G: 1, X: 2, I: 3 });
       assert.equal(calls.nonces.length, before + 3);
       assert.equal(calls.sends.length, sent);
+    }
+    for (const [verdict, count] of [["h2", 8], ["g2", 8], ["g3", 1]] as const) {
+      const before = calls.nonces.length;
+      levels.push(...Array(count).fill(verdict));
+      const [row] = (await ratingsReport([createTinfoilProvider({ route: "gateway", catalogFetch: catalog(full[0]!) })],
+        () => "synthetic", "test", 2)).rows;
+      assert.equal(calls.nonces.length - before, count);
+      assert.equal(row?.attempts.length, 1);
+      assert.equal(row?.levels, null);
+      assert.equal(row?.evidence?.appraisal, "rejected");
+      const axes = row!.evidence!.axes;
+      assert.equal(axes.H.criteria.cpuPolicy, verdict === "h2" ? "failed" : "unverified");
+      assert.equal(axes.H.criteria.hostFloors, "unverified");
+      assert.equal(axes.G.criteria.devicePolicy, verdict === "h2" ? "not_checked" : "failed");
+      assert.equal(axes.G.criteria.devices, verdict === "h2" ? "not_checked" : "unverified");
     }
     const signal = AbortSignal.timeout(30000);
     const caller = { ...parsePolicy(checked) };

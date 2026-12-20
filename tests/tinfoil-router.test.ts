@@ -68,6 +68,9 @@ test("router appraisal uses a fresh nonce per dispatch and admits only the route
 test("dev-labelled router component at H2 never raises the route above H3", async () => {
   const { deps } = await seams({ machinePolicy: "amd-genoa-dev" });
   const { security } = await appraiseRouter({ signal: AbortSignal.timeout(10000), policy, ...deps });
+  assert.equal(security.evidence?.componentRelease, "verified");
+  assert.equal(security.evidence?.componentFloors, "unverified");
+  assert.equal(security.evidence?.servingFreshness, "unsupported");
   assert.match(security.observed.join(" "), /amd-genoa-dev/);
   assert.match(security.observed.join(" "), /H2.*below local floors/);
   assert.equal(assessRoute(policy, security).accepted, true);
@@ -92,6 +95,7 @@ test("router dispatch is sealed to the attested key and never resent", async () 
     return new Response("rotated", { status: 422 });
   } });
   assert.deepEqual([security.route, security.code, security.host, security.gpu, security.egress], ["tinfoil-router", 3, 3, 3, 3]);
+  assert.ok(transport.expiresAt && transport.expiresAt > Date.now());
   assert.match(security.observed.join("\n"), /fresh nonce/);
   assert.doesNotMatch(security.observed.join("\n"), /no client nonce|resends once/);
   const request = () => transport.fetch(`${transport.baseUrl}/chat/completions`, {

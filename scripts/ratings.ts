@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs, parseEnv } from "node:util";
 import {
-  assessRoute, DEFAULT_POLICY, isolationLevel, isNetworkFailure, ModelUnavailable, parsePolicy, POLICY_VALUES,
+  assessmentDetails, rejectedAssessment, failureStage, assessRoute, EligibilityFailure, DEFAULT_POLICY, isolationLevel, isNetworkFailure, ModelUnavailable, parsePolicy, POLICY_VALUES,
   POSITIONS, RouteRejection, TeeError, type createTeeProvider, type RouteSecurity, type RatingsCatalog,
 } from "pi-tee-core";
 import { createChutesProvider } from "../packages/chutes/src/index.js";
@@ -20,7 +20,7 @@ const permissive = "trust-provider-and-host";
 // sample alone could never establish Tier 1, even on a G1 worker.
 const checked = "trust-provider-and-host,host=outdated-firmware,gpu=gaps";
 
-function tightestPolicy(security: RouteSecurity, potential: RouteSecurity, weakest: string) {
+function tightestPolicy(security: RouteSecurity, weakest: string) {
   for (const position of POSITIONS) {
     const defaults = parsePolicy(position);
     const settings: string[] = [position];
@@ -29,13 +29,13 @@ function tightestPolicy(security: RouteSecurity, potential: RouteSecurity, weake
     const providerTrust = defaults.code !== "public-release";
     for (const axis of ["code", "egress", "host", "gpu"] as const) {
       const minimum = !providerTrust ? 1 : axis === "code" ? 2 : axis === "egress" ? 3 : 1;
-      const value = POLICY_VALUES[axis][Math.max(minimum, security[axis], potential[axis]) - 1];
+      const value = POLICY_VALUES[axis][Math.max(minimum, security[axis]) - 1];
       if (value !== defaults[axis]) settings.push(`${axis}=${value}`);
     }
     try {
       const mode = settings.join(",");
       const policy = parsePolicy(mode);
-      if (assessRoute(policy, potential).accepted && assessRoute(policy, security).accepted) return mode;
+      if (assessRoute(policy, security).accepted) return mode;
     } catch (error) {
       if (!(error instanceof TeeError && error.code === "TEE_POLICY_INVALID")) throw error;
     }
@@ -70,13 +70,27 @@ function levels(security: RouteSecurity) {
   return { A: security.code, H: security.host, G: security.gpu, X: security.egress, I: isolationLevel(security) };
 }
 
-async function sample(provider: string, model: string, route: RatingsCatalog["routes"][number]) {
+function evidence(version: 1 | 2, security?: RouteSecurity, error?: unknown) {
+  if (version === 1) return {};
+  const stage = failureStage(error);
+  const gate = error instanceof EligibilityFailure ? error.gate : undefined;
+  const blocked = gate === "profile" || gate === "suite" || gate === "runtime" || gate === "route" || gate === "mode" ? gate :
+    error instanceof ModelUnavailable ? "model" : error instanceof TeeError && error.code === "TEE_API_KEY_REQUIRED" ? "credential" :
+    error instanceof TeeError && error.code === "TEE_MODEL_TRANSPORT_UNAVAILABLE" ? "transport" : null;
+  return { evidence: {
+    eligibility: { blocked, generation: security?.workerGeneration === "v3" ? "v3" : security?.workerGeneration === "classic" ? "classic" : null },
+    appraisal: security ? error ? "policy_rejected" : "authenticated" : blocked ? "not_run" : stage ? "rejected" : "incomplete",
+    axes: assessmentDetails(security, blocked ? undefined : error),
+  } };
+}
+
+async function sample(provider: string, model: string, route: RatingsCatalog["routes"][number], version: 1 | 2) {
   const identity = { provider, model, route: route.id };
-  const qualifies = (mode: string, security: RouteSecurity) => {
-    const policy = parsePolicy(mode);
-    return assessRoute(policy, route.potential).accepted && assessRoute(policy, security).accepted;
-  };
-  const modes = assessRoute(parsePolicy(checked), route.potential).accepted ? [checked, permissive] : [permissive];
+  const qualifies = (mode: string, security: RouteSecurity) =>
+    security.route === route.id && assessRoute(parsePolicy(mode), security).accepted &&
+      (security.build === undefined || [1, 2, 3, 4].includes(security.build)) &&
+      (security.review === undefined || [1, 2, 3].includes(security.review));
+  const modes = route.canAppraise(parsePolicy(checked)) ? [checked, permissive] : [permissive];
   const attempts = [];
   for (const mode of modes) {
     const signal = AbortSignal.timeout(600_000);
@@ -85,17 +99,19 @@ async function sample(provider: string, model: string, route: RatingsCatalog["ro
       if (!qualifies(mode, security)) throw new RouteRejection(security);
       const mostPermissivePolicy = qualifies(permissive, security) ? permissive : qualifies(checked, security) ? checked : null;
       if (!mostPermissivePolicy) throw new RouteRejection(security);
-      return { ...identity, levels: levels(security), admitted: true, tier1: qualifies(DEFAULT_POLICY, security),
-        tightestPolicy: tightestPolicy(security, route.potential, mostPermissivePolicy), mostPermissivePolicy,
+      return { ...identity, ...evidence(version, security), levels: levels(security), admitted: true, tier1: qualifies(DEFAULT_POLICY, security),
+        tightestPolicy: tightestPolicy(security, mostPermissivePolicy), mostPermissivePolicy,
         evidenceAt: new Date(checkedAt).toISOString(), checkedAt: new Date().toISOString(), policy: mode, error: null, attempts };
     } catch (error) {
       const detail = failure(signal.aborted ? new TeeError("TEE_REQUEST_ABORTED") : error);
-      attempts.push({ policy: mode, error: detail });
-      if (mode === permissive || detail.upstream || ["TEE_API_KEY_REQUIRED", "TEE_MODEL_UNAVAILABLE",
+      const verified = rejectedAssessment(signal, error);
+      const rejected = verified && verified.route === route.id ? verified : undefined;
+      const diagnostics = evidence(version, rejected, signal.aborted ? new TeeError("TEE_REQUEST_ABORTED") : error);
+      attempts.push({ policy: mode, error: detail, ...diagnostics });
+      if (mode === permissive || failureStage(error)?.checkedOnly || error instanceof EligibilityFailure || detail.upstream || ["TEE_API_KEY_REQUIRED", "TEE_MODEL_UNAVAILABLE",
         "TEE_MODEL_TRANSPORT_UNAVAILABLE", "TEE_MODEL_ATTESTATION_UNAVAILABLE", "TEE_REQUEST_ABORTED"].includes(detail.code)) {
-        const observed = error instanceof RouteRejection && error.security.route === route.id && error.security.cpuVerified
-          ? levels(error.security) : null;
-        return { ...identity, levels: observed, admitted: false, tier1: false, tightestPolicy: null, mostPermissivePolicy: null,
+        const observed = rejected ? levels(rejected) : null;
+        return { ...identity, ...diagnostics, levels: observed, admitted: false, tier1: false, tightestPolicy: null, mostPermissivePolicy: null,
           evidenceAt: observed ? new Date().toISOString() : null, checkedAt: new Date().toISOString(), policy: mode, error: detail, attempts };
       }
     }
@@ -103,7 +119,7 @@ async function sample(provider: string, model: string, route: RatingsCatalog["ro
   throw Error("No appraisal policy");
 }
 
-export async function ratingsReport(integrations: Integration[], credential: (provider: string) => string | undefined | Promise<string | undefined>, commit: string) {
+export async function ratingsReport(integrations: Integration[], credential: (provider: string) => string | undefined | Promise<string | undefined>, commit: string, schemaVersion: 1 | 2 = 1) {
   const rows: Awaited<ReturnType<typeof sample>>[] = [];
   const catalogErrors = [];
   const startedAt = new Date().toISOString();
@@ -119,10 +135,10 @@ export async function ratingsReport(integrations: Integration[], credential: (pr
       continue;
     }
     for (const id of catalog.modelIds) {
-      for (const route of catalog.routes) rows.push(await sample(provider, id, route));
+      for (const route of catalog.routes) rows.push(await sample(provider, id, route, schemaVersion));
     }
   }
-  return { schemaVersion: 1, commit, startedAt, finishedAt: new Date().toISOString(), defaultPolicy: DEFAULT_POLICY, catalogErrors, rows };
+  return { schemaVersion, commit, startedAt, finishedAt: new Date().toISOString(), defaultPolicy: DEFAULT_POLICY, catalogErrors, rows };
 }
 
 // Serialize calls *at the network seam*, including adapter-internal candidate
@@ -165,7 +181,7 @@ export function rateLimitedFetch(network: typeof fetch, now = Date.now,
 }
 
 async function main() {
-  const { values: { out } } = parseArgs({ options: { out: { type: "string" } } });
+  const { values: { out, evidence } } = parseArgs({ options: { out: { type: "string" }, evidence: { type: "boolean" } } });
   if (!out) throw Error();
   const commit = execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim();
   execFileSync("git", ["diff", "--quiet", "HEAD", "--", "packages", "scripts", "package-lock.json", "package.json"]);
@@ -181,7 +197,7 @@ async function main() {
       .then(data => parseEnv(data)[name], () => undefined);
     if (key) keys.push(key);
     return key;
-  }, commit);
+  }, commit, evidence ? 2 : 1);
   const json = JSON.stringify(report, null, 2) + "\n";
   if (keys.some(key => json.includes(key))) throw Error();
   const temp = out + "." + process.pid;

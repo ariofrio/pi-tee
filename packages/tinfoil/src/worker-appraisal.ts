@@ -1,11 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { assessRoute, checkGpuAppraisal as checkGpuPolicy, rateGpuAppraisal, runNvidiaVerifier, runNrasVerifier, parsePolicy, TeeError, fetchUpstream, readBoundedBody, type SecurityPolicy, type RouteSecurity } from "pi-tee-core";
+import { assessRoute, deriveSecurity, recordFailure, checkGpuAppraisal as checkGpuPolicy, rateGpuAppraisal, runNvidiaVerifier, runNrasVerifier, parsePolicy, TeeError, fetchUpstream, readBoundedBody, type SecurityPolicy, type RouteSecurity } from "pi-tee-core";
 import { GPU_POLICIES } from "./gpu-policy.js";
 import { verifyPublicBuildArtifacts } from "./public-build.js";
 import { assessGuestConfinement, guestSourceNow, type loadGuestSource } from "./guest-confinement.js";
 export { CERTIFICATE_CHAINS, REQUIRED_CLAIMS } from "pi-tee-core";
 
-import { classicRepo, INFERENCE_REPO, requireV3Gateway, V3_GATEWAY_QUALIFICATION, WORKER_HOST, v3Model } from "./worker-profile.js";
+import { classicRepo, INFERENCE_REPO, requireV3Gateway, V3_GATEWAY_QUALIFICATION, WORKER_CHECKS, WORKER_PROOFS, WORKER_HOST, v3Model } from "./worker-profile.js";
 import { replicaPicker, ReplicaPolicyRejection } from "./replica.js";
 import { verifyV3Artifacts } from "./v3-artifacts.js";
 export { WORKER_HOST };
@@ -98,6 +98,7 @@ async function appraiseEnvelope(options: WorkerOptions & {
       pending.catch(() => {});
     }
   }
+  let stage: "inventory" | "deviceVerifier" | undefined;
   try {
     const repo = v3 ? INFERENCE_REPO : classic;
     requireCondition(repo, "TEE_ENVELOPE_REJECTED");
@@ -117,6 +118,7 @@ async function appraiseEnvelope(options: WorkerOptions & {
     guestSource();
 
     // The helper authenticated both section byte strings through the CPU report.
+    stage = "inventory";
     const devices = JSON.parse(Buffer.from(envelope.device_evidence, "base64").toString("utf8"));
     const items: any[] = Array.isArray(devices.items) ? devices.items : [];
     const count = build.runtimeConfig.gpus;
@@ -126,14 +128,18 @@ async function appraiseEnvelope(options: WorkerOptions & {
       requireCondition(items.length === count, "TEE_GPU_POLICY_REJECTED");
       items.forEach((item, index) => requireCondition(item.id === `gpu${index}` && item.kind === "gpu" && item.vendor === "nvidia" &&
         item.format === "https://tinfoil.sh/format/nvidia-gpu-evidence/v1" && item.evidence?.nonce === nonce, "TEE_GPU_POLICY_REJECTED"));
+      stage = "deviceVerifier";
       const evidence = items.map(item => item.evidence);
       options.checkTime?.();
       const checked = policy.verifier === "nras" ? await runNrasVerifier({ evidence, nonce, signal }) :
         await (pending ?? verifyGpus({ evidence, nonce, signal, collateralOrigin: options.nvidiaCollateralOrigin }));
       rating = rateGpuAppraisal(GPU_POLICIES, checked, evidence, nonce, count, { cpuFresh: true, completeCoverage: true, cpuHash: true });
     }
-    if (v3 && rating.gpu === 2) throw new ReplicaPolicyRejection("TEE_GPU_POLICY_REJECTED");
-    if (v3) requireCondition(rating.gpu === 1, "TEE_GPU_POLICY_REJECTED");
+    stage = undefined;
+    if (v3 && rating.gpu !== 1) {
+      const error = rating.gpu === 2 ? new ReplicaPolicyRejection("TEE_GPU_POLICY_REJECTED") : new TeeError("TEE_GPU_POLICY_REJECTED");
+      throw recordFailure(error, "devicePolicy", true);
+    }
     const isolationCriteria = v3 ? undefined : assessGuestConfinement({ blobs: guestSource(), profile: build.runtimeConfig.profile });
     signal.throwIfAborted();
     const keys = JSON.parse(Buffer.from(envelope.crypto_material, "base64").toString("utf8")).items;
@@ -146,20 +152,30 @@ async function appraiseEnvelope(options: WorkerOptions & {
     const expiresAt = Math.min(checkedAt + 60000, challengeAt + 300000,
       v3 ? Date.parse(build.expiresAt) : Math.min(Date.parse(build.codeFreshness), Date.parse(build.platformFreshness)) + 7 * 86400000);
     requireCondition(Number.isSafeInteger(expiresAt) && expiresAt > checkedAt, "TEE_PUBLIC_SESSION_REJECTED");
-    const security: RouteSecurity = {
+    const security = deriveSecurity(WORKER_CHECKS, {
       workerGeneration: v3 ? "v3" : "classic", ...(v3 && { requiresLocalGpuAppraisal: true }),
-      route: options.host === undefined ? "tinfoil-gateway" : "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1, host: build.hostLevel, gpu: rating.gpu, egress: 2, build: 3, review: 3, isolationCriteria,
+      route: options.host === undefined || options.attestationRelay ? "tinfoil-gateway" : "tinfoil-direct", provider: "Tinfoil", isolationCriteria,
       observed: [options.host ?? "Gateway-selected v3 replica.", `${build.platform}; ${count} GPUs declared by the authenticated release.`, ...rating.observed,
         ...(build.hostLevel === 2 ? ["AMD firmware is below local floors; authenticated publisher minima and production restrictions still passed."] : []),
         "Intel OutOfDate TDX workers are unavailable under every policy: the pinned verifier rejects them during authentication.",
         "Tinfoil handling commitments have not been reviewed."],
-    };
+    }, {
+      model: options.model, expiresAt, hosts: [build.hostLevel],
+      verified: rating.gpu === 3 ? WORKER_PROOFS : [...WORKER_PROOFS, "servingInventory"],
+      gpu: policy.gpu === "unchecked" ? undefined : rating.gpu,
+    });
     if (v3) requireCondition(assessRoute(policy, security).accepted, "TEE_POLICY_ROUTE_REJECTED");
     return { tls: tls.data, hpke: hpke.data, security, publicBuild: {
       checkedAt, expiresAt, workloadDigest: build.digest, platformDigest: build.platformDigest,
       cvmManifestDigest: build.cvmManifestDigest, imageDigest: build.containerBuild.imageDigest, configDigest: build.runtimeConfig.configDigest,
       platform: build.platform, gpus: count,
     } };
+  } catch (error) {
+    if (error instanceof TeeError && !error.upstream && !error.cause) {
+      if (stage && error.code === "TEE_GPU_POLICY_REJECTED") recordFailure(error, stage, v3);
+      else if (!stage && error.code === "TEE_CPU_POLICY_REJECTED") recordFailure(error, "cpuPolicy", v3);
+    }
+    throw error;
   } finally { early.abort(); }
 }
 

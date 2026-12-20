@@ -1,9 +1,9 @@
-import { authenticateResponse, TeeError, withAbort, type runNvidiaVerifier, type RouteSecurity, type SdkTransport } from "pi-tee-core";
+import { deriveSecurity, authenticateResponse, TeeError, withAbort, type runNvidiaVerifier, type RouteSecurity, type SdkTransport } from "pi-tee-core";
 import { NEAR_BASE_URL } from "./catalog.js";
 import { createNearCpuVerifier, type NearHostRating } from "./cpu.js";
 import { NearDirectChannel } from "./direct-channel.js";
 import { NearSnpEvidence, parseReport } from "./dstack.js";
-import { nearModelVerification, observeNearGpuEvidence } from "./gpu.js";
+import { NEAR_CHECKS, nearModelVerification, observeNearGpuEvidence } from "./gpu.js";
 
 export interface NearGatewaySeams {
   cpu?: Pick<Parameters<typeof createNearCpuVerifier>[0], "collateral" | "verify" | "snpFetch" | "snpVerify">;
@@ -20,6 +20,7 @@ export async function openNearGatewayTransport(apiKey: string, signal: AbortSign
   signal.throwIfAborted();
   const channel = seams.channel ?? new NearDirectChannel(new URL(NEAR_BASE_URL).origin, signal, {}, { gatewayModel: model });
   const ratings: NearHostRating[] = [], observed: string[] = [];
+  const diagnostics: ("verified" | "unverified")[] = [];
   const snp = new NearSnpEvidence();
   const tdxQuote = createNearCpuVerifier({ ...seams.cpu, signal, comparison, snp, onRating: rating => ratings.push(rating) });
   class ChannelEvidence extends AttestationClient {
@@ -45,7 +46,11 @@ export async function openNearGatewayTransport(apiKey: string, signal: AbortSign
           const data = parseReport(new Uint8Array(await response.arrayBuffer())) as { model_attestations?: Record<string, unknown>[] };
           if (Array.isArray(data.model_attestations)) {
             for (const attestation of data.model_attestations) {
-              if (typeof attestation.nvidia_payload === "string") observed.push(...await observeNearGpuEvidence(attestation.nvidia_payload, url.searchParams.get("nonce")!, { signal, run: seams.runNvidiaVerifier }));
+              if (typeof attestation.nvidia_payload === "string") {
+                const detail = await observeNearGpuEvidence(attestation.nvidia_payload, url.searchParams.get("nonce")!, { signal, run: seams.runNvidiaVerifier });
+                diagnostics.push(detail.status);
+                observed.push(...detail.observed);
+              } else if (attestation.nvidia_payload != null) diagnostics.push("unverified");
               // GPU coverage is unknown. Preserve the CPU evidence; do not let GPU diagnostics gate G3.
               delete attestation.nvidia_payload;
             }
@@ -71,11 +76,11 @@ export async function openNearGatewayTransport(apiKey: string, signal: AbortSign
     channel.approve(peer);
   } catch (error) { channel.close(); throw error; }
   return {
-    security: { route: "near-gateway", provider: "NEAR", cpuVerified: true, code: 3, host: ratings.some(r => r.host === 2) ? 2 : 1, gpu: 3, egress: 3,
+    security: deriveSecurity(NEAR_CHECKS, { route: "near-gateway", provider: "NEAR",
       observed: [...new Set([...ratings.flatMap(r => r.observed), ...observed,
         "Gateway evidence, model evidence, the sealed request and its signature share one TLS connection to the quote-bound key; gateway replicas share that key, so it does not identify one serving instance",
         "Gateway CVM serves on CPU only; model-worker GPU coverage remains unknown", "NEAR commitments: no-training terms; no contractual zero-retention; deployed transcript retention is unverified"])],
-    },
+    }, { model, expiresAt: challengeAt + 300_000, hosts: ratings.map(r => r.host), verified: [], diagnostics }),
     expiresAt: challengeAt + 300_000, dispose: () => channel.close(),
     fetch: async (input, init) => {
       const controller = new AbortController();

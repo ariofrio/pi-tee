@@ -37,7 +37,7 @@ async function openEncryptedTransport(signal: AbortSignal, hpke: string, endpoin
   // across turns could correlate prompts; fresh salts sacrifice prefix-cache hits.
   const cacheSecret = randomBytes(32).toString("hex");
   let sent = false;
-  return { baseUrl, fetch: async (input, init) => {
+  return { baseUrl, expiresAt, fetch: async (input, init) => {
     const request = new Request(input, init);
     if (request.url !== addressed || request.method !== "POST" || sent) throw new TeeError("TEE_REQUEST_REJECTED");
     sent = true;

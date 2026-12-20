@@ -1,12 +1,12 @@
 import {
-  assessRoute, createTeeProvider, resolvePolicy, type SecurityPolicy,
+  canAppraise, createTeeProvider, resolvePolicy, type SecurityPolicy,
   TeeError, type PolicyMode,
 } from "pi-tee-core";
 import { appraiseDirectCandidates, openRatedPublicWorkerTransport, type WorkerSelection } from "./public-session.js";
 import { appraiseGatewayCandidates, GATEWAY_LIMITATIONS, openRatedGatewayTransport } from "./gateway.js";
-import { WORKER_MODELS } from "./worker-profile.js";
+import { WORKER_CHECKS, WORKER_MODELS } from "./worker-profile.js";
 import { PUBLIC_BUILD_PROFILE_ENABLED } from "./public-policy.js";
-import { openRatedRouterTransport, ROUTER_POTENTIAL, type RouterSeams } from "./router.js";
+import { openRatedRouterTransport, ROUTER_CHECKS, type RouterSeams } from "./router.js";
 import { parseTinfoilCatalog, TINFOIL_BASE_URL } from "./catalog.js";
 export { parseTinfoilCatalog, TINFOIL_BASE_URL } from "./catalog.js";
 
@@ -36,7 +36,6 @@ export function createTinfoilProvider(options: {
   const { requiredGeneration } = options;
   if (requiredGeneration !== undefined && ((route !== "direct" && route !== "gateway") ||
       (requiredGeneration !== "v3" && requiredGeneration !== "classic"))) throw new TeeError("TEE_ROUTE_INVALID");
-  const publicPotential = { route: "tinfoil-direct", provider: "Tinfoil", cpuVerified: true, code: 1 as const, host: 1 as const, gpu: 1 as const, egress: 2 as const, build: 3 as const, review: 3 as const, observed: [] };
   // Only dispatch supplies remainingMs. Bound selection separately so it cannot abort an owned stream.
   type WorkerRequest = { signal: AbortSignal; model: { id: string }; policy: SecurityPolicy; remainingMs?: number; callerDeadline?: number };
   function selection({ policy, remainingMs, callerDeadline }: WorkerRequest, direct: boolean): WorkerSelection {
@@ -45,7 +44,7 @@ export function createTinfoilProvider(options: {
     // eligible route and the send, without moving the caller's cutoff.
     const now = performance.now();
     const end = callerDeadline ?? now + remainingMs;
-    const shares = route === "auto" ? 2 + Number(direct) + Number(assessRoute(policy, ROUTER_POTENTIAL).accepted) : 1;
+    const shares = route === "auto" ? 2 + Number(direct) + Number(canAppraise(ROUTER_CHECKS, policy)) : 1;
     const ms = Math.max(0, (end - now) / shares);
     return { dispatch: true, requiredGeneration, budget: {
       signal: AbortSignal.timeout(Math.ceil(ms)), deadline: shares === 1 ? end : now + Math.floor(ms), callerDeadline: end,
@@ -58,16 +57,16 @@ export function createTinfoilProvider(options: {
     assumptions: [...TINFOIL_ASSUMPTIONS, ...(PUBLIC_BUILD_PROFILE_ENABLED && (route === "auto" || route === "gateway") ? GATEWAY_LIMITATIONS : []), "Intel OutOfDate TDX direct workers are unavailable under every policy; the pinned verifier rejects them during authentication."],
     openSdkTransport: async () => { throw new TeeError("TEE_POLICY_ROUTE_REJECTED"); },
     routes: [
-      ...(route === "router" || route === "gateway" || !PUBLIC_BUILD_PROFILE_ENABLED ? [] : [{ id: "tinfoil-direct", potential: publicPotential, limitations: ["Intel OutOfDate TDX workers are skipped under every policy because the pinned verifier rejects them during authentication."], modelIds: WORKER_MODELS,
+      ...(route === "router" || route === "gateway" || !PUBLIC_BUILD_PROFILE_ENABLED ? [] : [{ id: "tinfoil-direct", plan: WORKER_CHECKS, limitations: ["Intel OutOfDate TDX workers are skipped under every policy because the pinned verifier rejects them during authentication."], modelIds: WORKER_MODELS,
         appraiseCandidates: async (request: WorkerRequest) => appraiseDirectCandidates(request.signal, request.model.id, request.policy, selection(request, true)),
         openSession: async (request: WorkerRequest) => openRatedPublicWorkerTransport(request.signal, request.model.id, request.policy, selection(request, true)),
       }]),
-      ...(route !== "auto" && route !== "gateway" || !PUBLIC_BUILD_PROFILE_ENABLED ? [] : [{ id: "tinfoil-gateway", potential: { ...publicPotential, route: "tinfoil-gateway" }, modelIds: WORKER_MODELS,
+      ...(route !== "auto" && route !== "gateway" || !PUBLIC_BUILD_PROFILE_ENABLED ? [] : [{ id: "tinfoil-gateway", plan: WORKER_CHECKS, modelIds: WORKER_MODELS,
         ...(route === "auto" ? { fallbackFor: "tinfoil-direct", preferenceReason: "Direct exposes the API key and metadata to fewer parties." } : {}),
         appraiseCandidates: async (request: WorkerRequest) => appraiseGatewayCandidates(request.signal, request.model.id, request.policy, undefined, selection(request, false)),
         openSession: async (request: WorkerRequest) => openRatedGatewayTransport(request.signal, request.model.id, request.policy, undefined, selection(request, false)),
       }]),
-      ...(route === "direct" || route === "direct-public" || route === "gateway" ? [] : [{ id: "tinfoil-router", potential: ROUTER_POTENTIAL,
+      ...(route === "direct" || route === "direct-public" || route === "gateway" ? [] : [{ id: "tinfoil-router", plan: ROUTER_CHECKS,
         openSession: async ({ signal, policy }: { signal: AbortSignal; policy: import("pi-tee-core").SecurityPolicy }) => openRatedRouterTransport(signal, policy, options.router),
       }]),
     ],

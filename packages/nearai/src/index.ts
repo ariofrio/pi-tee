@@ -1,7 +1,8 @@
 import {
-  assessRoute, compareRoutes, RouteFailure, RouteRejection, createTeeProvider, describeUpstream, resolveModelVisibility, resolvePolicy, TeeError, upstreamFailure,
+  bindAssessment, assessRoute, compareRoutes, RouteFailure, RouteRejection, createTeeProvider, describeUpstream, resolveModelVisibility, resolvePolicy, TeeError, upstreamFailure,
   withAbort, type ModelVisibility, type UpstreamCause, type PolicyMode, type ProviderDefinition, type RouteSecurity, type TeeRouteDefinition,
 } from "pi-tee-core";
+import { NEAR_CHECKS } from "./gpu.js";
 import { NEAR_BASE_URL } from "./catalog.js";
 import { openNearGatewayTransport, type NearGatewaySeams } from "./gateway.js";
 import { discoverNearDirectEndpoints, loadNearCatalog } from "./discovery.js";
@@ -85,7 +86,6 @@ export function createNearProvider(options: {
     : route === "direct" ? "Direct only; no gateway fallback."
     : "Compare both routes under the same policy; prefer Gateway at equal levels or if Direct is unavailable.";
   const policy = options.policy ?? resolvePolicy(process.env.PI_TEE_POLICY);
-  const potential = { provider: "NEAR", cpuVerified: true, code: 3 as const, host: 1 as const, gpu: 3 as const, egress: 3 as const, observed: [] };
   const directModelIds: string[] = [];
   let directEndpoints = new Map<string, string[]>();
   let discoveryNotes: string[] = [];
@@ -110,7 +110,7 @@ export function createNearProvider(options: {
     openSdkTransport: options.openSdkTransport ?? (async () => { throw new TeeError("TEE_POLICY_ROUTE_REJECTED"); }),
     parallelRoutes: true,
     routes: [
-      ...(route === "direct" ? [] : [{ id: "near-gateway", potential: { ...potential, route: "near-gateway" },
+      ...(route === "direct" ? [] : [{ id: "near-gateway", plan: NEAR_CHECKS,
         openSession: async ({ apiKey, signal, model, remainingMs }: Parameters<TeeRouteDefinition["openSession"]>[0]) => {
           assertNearRuntime();
           const budget = comparisonBudget(remainingMs, !route && directEndpoints.has(model.id));
@@ -131,11 +131,11 @@ export function createNearProvider(options: {
               throw new TeeError(error instanceof TeeError ? error.code : "TEE_ATTESTATION_REJECTED", undefined, cause);
             });
             if (!transport.security) { transport.dispose?.(); throw new TeeError("TEE_ATTESTATION_REJECTED"); }
-            return { security: transport.security, transport };
+            return bindAssessment({ security: transport.security, transport });
           } finally { clearTimeout(timer); }
         },
       }]),
-      ...(route === "gateway" ? [] : [{ id: "near-direct", potential: { ...potential, route: "near-direct" }, modelIds: directModelIds, available: () => true,
+      ...(route === "gateway" ? [] : [{ id: "near-direct", plan: NEAR_CHECKS, modelIds: directModelIds, available: () => true,
         openSession: async ({ apiKey, signal, model, policy, remainingMs }: Parameters<TeeRouteDefinition["openSession"]>[0]) => {
           assertNearRuntime();
           const directNotes: string[] = [];
@@ -178,7 +178,7 @@ export function createNearProvider(options: {
               if (rejected) throw new RouteRejection(rejected, directNotes);
               throw new RouteFailure("near-direct", "TEE_ATTESTATION_REJECTED", directNotes, upstream);
             }
-            return { security: picked.security, transport: picked, notes: directNotes };
+            return bindAssessment({ security: picked.security, transport: picked, notes: directNotes });
           } catch (error) { picked?.dispose?.(); throw error; }
         },
       }]),

@@ -7,7 +7,21 @@ import {
   SHIPPED_CATALOG,
 } from "../packages/privatemode/src/catalog.js";
 import { createPinnedManifestPolicy, MANIFEST_SHA256, shippedManifestPolicy } from "../packages/privatemode/src/manifest.js";
+import { deriveSecurity, canAppraise } from "pi-tee-core";
+import { MESH_CHECKS } from "../packages/privatemode/src/transport.js";
 import { decodeCoordinatorResponse } from "../packages/privatemode/src/evidence.js";
+
+test("mesh requires the authenticated coordinator and all pins without inheriting component floors", () => {
+  const identity = { provider: "test", route: "mesh", observed: [] };
+  assert.equal(canAppraise(MESH_CHECKS, "trust-provider-and-host,code=fixed-private"), true);
+  assert.equal(canAppraise(MESH_CHECKS, "trust-provider-and-host,host=current"), false);
+  assert.throws(() => deriveSecurity(MESH_CHECKS, identity, { hosts: "authenticated-coordinator", verified: [] }));
+  assert.throws(() => deriveSecurity(MESH_CHECKS, identity, { hosts: [1], verified: ["fixedRecipients"] }));
+  const security = deriveSecurity(MESH_CHECKS, identity, { hosts: "authenticated-coordinator", verified: ["fixedRecipients"], coordinatorFloors: true });
+  assert.deepEqual([security.code, security.host, security.gpu, security.egress], [2, 3, 3, 3]);
+  assert.equal(security.evidence?.componentFloors, "verified");
+  assert.equal(security.evidence?.servingFreshness, "unsupported");
+});
 
 test("the diagnostic decoder and Go verifier cannot select different case-aliased attestation fields", () => {
   const doc = {

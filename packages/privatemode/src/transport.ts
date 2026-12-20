@@ -2,6 +2,8 @@ import { Worker } from "node:worker_threads";
 import {
   TeeError,
   IntelPcs,
+  evidencePlan,
+  bindAssessment, deriveSecurity, type RouteSession,
   isNetworkFailure,
   upstreamFailure,
   readBoundedBody,
@@ -13,6 +15,8 @@ import {
 } from "pi-tee-core";
 import { guardPrivatemodeWire, PRIVATEMODE_BASE_URL } from "./wire.js";
 import type { AdmittedManifest } from "./manifest.js";
+
+export const MESH_CHECKS = evidencePlan({ anchor: "coordinator", required: ["fixedRecipients"], devices: "unsupported" });
 
 export async function openPrivatemodeTransport(options: {
   apiKey: string;
@@ -50,9 +54,10 @@ export async function openPrivatemodeTransport(options: {
   let pendingChunk: number | undefined;
   // The SDK's own errors are discarded; only a fixed class of the last failed hop is kept.
   let upstream: UpstreamCause | undefined;
-  let finishReady: (result: { observed: string[] }) => void;
+  type Ready = { observed: string[]; coordinatorFloors?: boolean };
+  let finishReady: (result: Ready) => void;
   let rejectReady: (error: Error) => void;
-  const admitted = new Promise<{ observed: string[] }>((resolve, reject) => {
+  const admitted = new Promise<Ready>((resolve, reject) => {
     finishReady = resolve;
     rejectReady = reject;
   });
@@ -90,7 +95,7 @@ export async function openPrivatemodeTransport(options: {
     if (message.kind === "ready") {
       ready = true;
       clearTimeout(timer);
-      finishReady({ observed: message.observed });
+      finishReady({ observed: message.observed, coordinatorFloors: message.coordinatorFloors });
       return;
     }
     if (message.kind === "error") {
@@ -205,22 +210,17 @@ export async function openPrivatemodeTransport(options: {
     dispose();
     throw new TeeError("TEE_ATTESTATION_REJECTED");
   }
-  const security: RouteSecurity = {
+  const security = deriveSecurity(MESH_CHECKS, {
     route: "privatemode-mesh",
     provider: "Privatemode",
-    cpuVerified: true,
-    code: 2,
-    host: 3,
-    gpu: 3,
-    egress: 3,
     observed: [
       `Exact manifest SHA-256 ${options.manifest.sha256}, source ${options.manifest.source}; change admission is controlled locally and recorded before bootstrap.`,
       "Client-fresh hardware evidence binds Coordinator state and mesh CA; serving-worker reports are neither client-fresh nor client-verified. No serving GPU evidence is authenticated by the client.",
       ...result.observed,
       "All manifest-admitted key recipients count, including secret service and all workloads sharing the deployment key. Their firmware, GPU coverage and handling are unverified below A1.",
     ],
-  };
-  return {
+  }, { model: options.model, expiresAt: started + 60000, hosts: "authenticated-coordinator", verified: ["fixedRecipients"], coordinatorFloors: result.coordinatorFloors });
+  return bindAssessment<RouteSession>({
     security,
     transport: {
       baseUrl: PRIVATEMODE_BASE_URL,
@@ -266,5 +266,5 @@ export async function openPrivatemodeTransport(options: {
         });
       },
     },
-  };
+  });
 }

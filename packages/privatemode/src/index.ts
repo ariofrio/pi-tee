@@ -14,7 +14,7 @@ import {
   type ManifestAdmissionPolicy,
   type AdmittedManifest,
 } from "./manifest.js";
-import { openPrivatemodeTransport } from "./transport.js";
+import { MESH_CHECKS, openPrivatemodeTransport } from "./transport.js";
 import { PRIVATEMODE_BASE_URL } from "./wire.js";
 export {
   createPinnedManifestPolicy,
@@ -88,16 +88,7 @@ export function createPrivatemodeProvider(
     routes: [
       {
         id: "privatemode-mesh",
-        potential: {
-          route: "privatemode-mesh",
-          provider: "Privatemode",
-          cpuVerified: true,
-          code: 2,
-          host: 3,
-          gpu: 3,
-          egress: 3,
-          observed: [],
-        },
+        plan: MESH_CHECKS,
         openSession: async ({ apiKey, model, signal }) => {
           const admitted = await admissionPolicy.admit(signal);
           const manifest = {

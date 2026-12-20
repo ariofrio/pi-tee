@@ -165,6 +165,9 @@ test("authenticated NEAR SEV-SNP evidence is admitted with the SDK's nonce, key 
     assert.deepEqual(opened.requests, ["GET /v1/attestation/report null"]);
     assert.equal(transport.security.host, 1);
     assert.equal(transport.security.code, 3);
+    assert.equal(transport.security.evidence?.servingFreshness, "verified");
+    assert.equal(transport.security.evidence?.publicClosure, "unsupported");
+    assert.equal(transport.security.evidence?.servingInventory, "unsupported");
     for (const line of [
       "Authenticated SEV-SNP 1a/02/01 firmware 1.58 build 10; current TCB bootloader 03, TEE 03, SNP 08, microcode 76, FMC 01; launch TCB bootloader 03, TEE 03, SNP 08, microcode 76, FMC 01.",
       "SEV-SNP host: AMD's ARK-Turin root and KDS collateral are hardware authorities for this route",
@@ -288,7 +291,7 @@ test("reports that are not strict UTF-8 JSON are rejected before the SDK, whatev
 });
 
 // The recorded public gateway report (TDX) with a synthetic Intel verifier, and synthetic SEV-SNP model evidence.
-async function openGateway(mode: "normal" | "mixed gateway" | "malformed mixed gateway" | "malformed gateway" | "BOM mixed gateway" | "SNP-only gateway" | "mixed model" | "malformed model" | "BOM malformed model") {
+async function openGateway(mode: "bad diagnostic" | "normal" | "mixed gateway" | "malformed mixed gateway" | "malformed gateway" | "BOM mixed gateway" | "SNP-only gateway" | "mixed model" | "malformed model" | "BOM malformed model") {
   const fixture = JSON.parse(await readFile("tests/fixtures/near-gateway-attestation.json", "utf8"));
   const gateway = fixture.gateway_attestation;
   const approvals: string[] = [];
@@ -316,7 +319,7 @@ async function openGateway(mode: "normal" | "mixed gateway" | "malformed mixed g
       if (mode === "mixed model") model.intel_quote = "ab";
       if (mode === "malformed model") return new Response(malformedJson({ model_attestations: [model] }));
       if (mode === "BOM malformed model") return new Response(Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), malformedJson({ model_attestations: [model] })]));
-      return Response.json({ model_attestations: [model] });
+      return Response.json({ model_attestations: [mode === "bad diagnostic" ? { ...model, nvidia_payload: {} } : model] });
     }) as typeof fetch,
     approve(fingerprint: string) { approvals.push(fingerprint); },
     close() {},
@@ -333,6 +336,11 @@ async function openGateway(mode: "normal" | "mixed gateway" | "malformed mixed g
 }
 
 test("the gateway admits SEV-SNP model evidence but only Intel evidence for itself", async () => {
+  const malformed = await (await openGateway("bad diagnostic")).transport;
+  try {
+    assert.equal(malformed.security.gpu, 3);
+    assert.equal(malformed.security.evidence?.devices, "unverified");
+  } finally { malformed.dispose?.(); }
   const normal = await openGateway("normal");
   const transport = await normal.transport;
   try {

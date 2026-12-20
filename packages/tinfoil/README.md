@@ -11,7 +11,7 @@ PI_TEE_POLICY=public-builds,egress=metadata \
   node_modules/.bin/pi -e packages/tinfoil/dist/extension.js
 ```
 
-The workspace [ratings report](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/ratings.md) samples routes independently and retains fixed inner public-build failure codes, not helper output.
+The workspace [ratings report](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/ratings.md) samples routes independently and retains fixed inner public-build failure codes, not helper output. `--evidence` separates profile, functional suite and runtime blocks from fresh worker checks.
 
 Use `/login tinfoil`; Pi's stored key wins over `TINFOIL_API_KEY`. `/logout` removes it. `/tinfoil status`, `/tinfoil models refresh` and `/tinfoil policy <setting>` use the [shared command contract](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/commands-settings.md). Policy changes abort active requests and are session-only.
 

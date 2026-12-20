@@ -13,7 +13,7 @@ PI_TEE_POLICY=trust-provider-and-host,code=fixed-private \
 
 Run `/privatemode models refresh` after login. The authenticated catalog replaces the startup snapshot with all generation + tool-calling IDs. Aliases are selectable separately; a request uses one ID and the same manifest-gated mesh. [Token limits and reasoning controls](https://github.com/ariofrio/pi-tee/blob/main/docs/providers/privatemode.md#models-and-reasoning) are catalog and template claims, not evidence. Both Pi streaming APIs clamp top-level effort after payload hooks; unknown templates use server defaults.
 
-The workspace [ratings report](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/ratings.md) requires credentialed live discovery and never substitutes the shipped catalog.
+The workspace [ratings report](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/ratings.md) requires credentialed live discovery and never substitutes the shipped catalog. `--evidence` distinguishes authenticated Coordinator properties from unverified serving-worker properties.
 
 Use `/login privatemode`; Pi's stored key wins over `PRIVATEMODE_API_KEY`. `/logout` removes it. `/privatemode status`, `/privatemode models refresh` and `/privatemode policy <setting>` use the [shared command contract](https://github.com/ariofrio/pi-tee/blob/main/docs/reference/commands-settings.md). Policy changes abort active requests and are session-only.
 

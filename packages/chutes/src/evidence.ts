@@ -37,7 +37,7 @@ function layoutBinding(evidence: Record<string, unknown>, signed: Record<string,
     if (evidence.nvswitch_evidence_raw !== undefined && evidence.nvswitch_evidence_raw !== null) throw new Error();
     if (evidence.gpu_evidence_raw !== undefined && evidence.gpu_evidence_raw !== null && evidence.gpu_evidence_raw !== signed.nvtrust_evidence) throw new Error();
     const gpus = typeof signed.nvtrust_evidence === "string" ? JSON.parse(signed.nvtrust_evidence) : signed.nvtrust_evidence;
-    return { first: n, gpus, observed: [] as string[] };
+    return { workloadBound: false, first: n, gpus, observed: [] as string[] };
   }
   if (!expected || Object.keys(signed).sort().join() !== [...WORKLOAD_SIGNED].sort().join()) throw new Error();
   const workload = workloadOf(evidence.workload);
@@ -48,7 +48,7 @@ function layoutBinding(evidence: Record<string, unknown>, signed: Record<string,
   if (typeof gpuRaw !== "string" || typeof switchRaw !== "string" || gpuRaw !== signed.gpu_evidence || switchRaw !== signed.nvswitch_evidence) throw new Error();
   if (!Array.isArray(JSON.parse(switchRaw))) throw new Error();
   const first = sha256(Buffer.concat([n, Buffer.from(workload.digest.slice(7), "hex"), sha256(workload.chuteId), sha256(workload.configId), sha256(gpuRaw), sha256(switchRaw)]));
-  return { first, gpus: JSON.parse(gpuRaw), observed: [`VM image 1.6.0 layout: the quote also binds image ${workload.digest}, this chute, launch config ${workload.configId} and the reported GPU and NVSwitch evidence.`] };
+  return { workloadBound: true, first, gpus: JSON.parse(gpuRaw), observed: [`VM image 1.6.0 layout: the quote also binds image ${workload.digest}, this chute, launch config ${workload.configId} and the reported GPU and NVSwitch evidence.`] };
 }
 
 /** Whether any object in already-valid JSON text repeats a member name, compared after unescaping. */
@@ -118,7 +118,7 @@ export async function verifyChutesInstance(value: unknown, publicKey: string, no
     if (signed.nonce !== nonce || signedQuotes.length !== 1 || signedQuotes[0] !== evidence.quote) throw new Error();
     if (!Array.isArray(layout.gpus) || JSON.stringify(layout.gpus) !== JSON.stringify(evidence.gpu_evidence)) throw new Error();
     const rating = rateAuthenticatedTdxHost(checked.status, td.teeTcbSvn, collateral);
-    return { ...rating, observed: [...rating.observed, ...layout.observed] };
+    return { ...rating, workloadBound: layout.workloadBound, observed: [...rating.observed, ...layout.observed] };
   } catch {
     signal.throwIfAborted();
     throw new TeeError("TEE_ATTESTATION_REJECTED");

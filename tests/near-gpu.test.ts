@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFile } from "node:fs/promises";
 import { openDirectNearTransport } from "../packages/nearai/src/direct.js";
-import { checkNearGpuEvidence, nearModelVerification } from "../packages/nearai/src/gpu.js";
+import { observeNearGpuEvidence, checkNearGpuEvidence, nearModelVerification } from "../packages/nearai/src/gpu.js";
 
 // Policy over NVIDIA's local verdict. Signature, reference and revocation
 // results come from the real verifier in the live check; these cases mutate an
@@ -47,6 +47,12 @@ async function check(text: string, result: ReturnType<typeof verdict>, policy: t
   await checkNearGpuEvidence(text, { signal: AbortSignal.timeout(10000), policy: policy === "default" ? undefined : policy, run: async options => { calls.push(options); return result; } });
   return calls;
 }
+
+test("optional reported-device observations distinguish authentication from coverage", async () => {
+  const options = { signal: AbortSignal.timeout(10000), run: async () => verdict(eight) };
+  assert.equal((await observeNearGpuEvidence(payload(), nonce, options)).status, "verified");
+  assert.equal((await observeNearGpuEvidence(payload(), "00".repeat(32), options)).status, "unverified");
+});
 
 test("by default NEAR's eight PPCIe Hopper GPUs fail closed under the shared GPU policy", async () => {
   await assert.rejects(check(payload(), verdict(eight), "default"), /TEE_GPU_POLICY_REJECTED/);

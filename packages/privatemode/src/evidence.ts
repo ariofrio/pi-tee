@@ -68,7 +68,7 @@ function fields(raw: Uint8Array): Map<number, bigint | Uint8Array> {
 export function coordinatorFloorObservation(
   document: Record<string, unknown>,
   editions: readonly unknown[],
-): string {
+): { detail: string; met?: boolean } {
   try {
     const raw = fields(
       Buffer.from(document.raw_attestation_doc as string, "base64"),
@@ -76,7 +76,8 @@ export function coordinatorFloorObservation(
     const oid = (document.attestation_type as number[]).join(".");
     if (oid === "1.3.9901.2.2") {
       const td = fields(raw.get(2) as Uint8Array);
-      return `Coordinator authenticated TDX floors: ${tdxMeetsFloors(td.get(1) as Uint8Array, editions) ? "met" : "below floor or incomplete"}; serving-worker floors and freshness remain unverified (H3).`;
+      const met = tdxMeetsFloors(td.get(1) as Uint8Array, editions);
+      return { met, detail: `Coordinator authenticated TDX floors: ${met ? "met" : "below floor or incomplete"}; serving-worker floors and freshness remain unverified (H3).` };
     }
     if (oid === "1.3.9901.2.1") {
       const report = fields(raw.get(1) as Uint8Array);
@@ -111,10 +112,10 @@ export function coordinatorFloorObservation(
         n(1) >= 3 &&
         snpMeetsFloors(evidence) &&
         snpMeetsFloors({ ...evidence, current: tcb(18), launch: tcb(20) });
-      return `Coordinator authenticated SNP floors (${cpu}, build ${evidence.build}): ${met ? "met" : "below floor or incomplete"}; serving-worker floors and freshness remain unverified (H3).`;
+      return { met, detail: `Coordinator authenticated SNP floors (${cpu}, build ${evidence.build}): ${met ? "met" : "below floor or incomplete"}; serving-worker floors and freshness remain unverified (H3).` };
     }
   } catch {
     /* Unknown/missing authenticated fields cannot establish floors. */
   }
-  return "Coordinator floor values unavailable; serving-worker floors and freshness remain unverified (H3).";
+  return { detail: "Coordinator floor values unavailable; serving-worker floors and freshness remain unverified (H3)." };
 }

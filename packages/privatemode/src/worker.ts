@@ -143,10 +143,12 @@ void (async () => {
     );
     await client.updateSecret();
     if (!attestation || !nonce) throw new TeeError("TEE_ATTESTATION_REJECTED");
+    const floors = coordinatorFloorObservation(attestation, editions);
     initialized = true;
     port.postMessage({
       kind: "ready",
-      observed: [coordinatorFloorObservation(attestation, editions)],
+      observed: [floors.detail],
+      coordinatorFloors: floors.met,
       checkedAt: Date.now(),
     });
   } catch {

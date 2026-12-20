@@ -4,7 +4,8 @@ import {
   type AssistantMessageEventStream, type Model, type Provider, type SimpleStreamOptions,
 } from "@earendil-works/pi-ai/compat";
 import { describeUpstream, parsePolicy, resolveModelVisibility, resolvePolicy, TeeError, upstreamFailure, type SecurityPolicy, type ModelVisibility, type PolicyMode, type UpstreamCause } from "./policy.js";
-import { assessRoute, compareRoutes, RouteFailure, RouteRejection, ROUTE_AXES, type RouteSecurity, type RouteDecision } from "./security.js";
+import { attainable, beginAssessment, type EvidencePlan } from "./evidence.js";
+import { assessRoute, compareRoutes, thresholdFailures, RouteFailure, RouteRejection, ROUTE_AXES, type RouteSecurity, type RouteDecision } from "./security.js";
 import { entries } from "./catalog.js";
 import { guardChatFetch, isNetworkFailure, readBoundedBody } from "./transport.js";
 
@@ -103,7 +104,7 @@ interface RouteRequest {
   callerDeadline?: number;
 }
 
-interface RouteSession {
+export interface RouteSession {
   security: RouteSecurity;
   admission?: PublicBuildAdmission;
   notes?: readonly string[];
@@ -124,8 +125,9 @@ export interface TeeRouteDefinition {
   fallbackFor?: string;
   preferenceReason?: string;
   id: string;
-  /** Best possible levels, used only for catalog filtering and preflight eligibility. */
-  potential: RouteSecurity;
+  plan?: EvidencePlan;
+  /** Compatibility for external adapters. Only used before appraisal. */
+  potential?: RouteSecurity;
   modelIds?: readonly string[];
   /** Adapter-owned route availability; never persisted in catalog snapshots. */
   available?: (model: TeeCatalogModel) => boolean;
@@ -143,7 +145,7 @@ export interface RatingsCatalog {
   modelIds: string[];
   routes: {
     id: string;
-    potential: RouteSecurity;
+    canAppraise(policy: SecurityPolicy): boolean;
     appraise(id: string, mode: string, signal: AbortSignal): Promise<{ security: RouteSecurity; checkedAt: number }>;
   }[];
 }
@@ -175,6 +177,30 @@ function checkEndpoint(baseUrl: string) {
   const endpoint = new URL(baseUrl);
   if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.search || endpoint.hash ||
       endpoint.pathname !== "/v1" || endpoint.href !== `${endpoint.origin}/v1`) throw new TeeError("TEE_REQUEST_REJECTED");
+}
+
+function preflight(route: TeeRouteDefinition, policy: SecurityPolicy) {
+  if (route.plan && !route.potential) {
+    const bound = attainable(route.plan, policy.gpu === "unchecked");
+    const failures = thresholdFailures(policy, bound);
+    return { bound, accepted: failures.length === 0, reason: failures.join("; ") };
+  }
+  if (!route.plan && route.potential) return { bound: route.potential, ...assessRoute(policy, route.potential) };
+  throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
+}
+
+// A rejected sample is consumable only by its originating ratings attempt.
+// Rethrowing a validated exception is not a new appraisal.
+const assessedRejections = new WeakMap<AbortSignal, { error: RouteRejection; security: RouteSecurity }>();
+function policyRejection(signal: AbortSignal, security: RouteSecurity) {
+  const error = new RouteRejection(security);
+  assessedRejections.set(signal, { error, security: structuredClone(security) });
+  return error;
+}
+export function rejectedAssessment(signal: AbortSignal, error: unknown) {
+  const result = assessedRejections.get(signal);
+  assessedRejections.delete(signal);
+  if (!signal.aborted && result && result.error === error) return result.security;
 }
 
 function evaluateSession(route: TeeRouteDefinition, requestPolicy: SecurityPolicy, security: RouteSecurity) {
@@ -378,31 +404,34 @@ export function createTeeProvider(definition: ProviderDefinition) {
             if (!routeAvailable(route, canonical)) return;
             const preferred = route.fallbackFor && groups.find(group => group.route.id === route.fallbackFor);
             const best = preferred && current(preferred.route, preferred.choices);
-            if (best && compareRoutes(best.session.security, route.potential) <= 0) {
+            const possible = preflight(route, requestPolicy);
+            if (best && compareRoutes(best.session.security, possible.bound) <= 0) {
               decisions.push({ route: route.id, accepted: false, picked: false, reason: `Not appraised: ${route.fallbackFor} qualifies. ${route.preferenceReason ?? "Preferred route qualifies."}`, trusts: [], gaps: [] });
               return;
             }
-            const possible = assessRoute(requestPolicy, route.potential);
             if (!possible.accepted) {
               decisions.push({ route: route.id, accepted: false, picked: false, reason: `Cannot qualify: ${possible.reason}`, trusts: [], gaps: [] });
               return;
             }
+            const assessment = beginAssessment(route.plan, canonical.id, !!route.appraiseCandidates, requestPolicy);
             try {
               const request = { signal, model: structuredClone(canonical), policy: requestPolicy,
                 callerDeadline: deadline, remainingMs: Math.max(0, deadline - performance.now()) };
               let offers: readonly Choice[];
               if (route.appraiseCandidates) {
-                const candidates = await route.appraiseCandidates(request);
+                const candidates = await assessment.run(() => route.appraiseCandidates!(request));
                 offers = candidates.flatMap(session => {
                   const choice = { lazy: true, session } as const;
                   if (typeof session?.available !== "function" || typeof session.openTransport !== "function") return [];
-                  try { checkedAdmission(choice); } catch { return []; }
+                  // Expiry or a bad receipt excludes this worker, not its live siblings.
+                  try { checkedAdmission(choice); assessment.validate(session); } catch { return []; }
                   return [choice];
                 });
                 if (candidates.length && !offers.length) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
               } else {
-                const session = await route.openSession({ ...request, apiKey });
+                const session = await assessment.run(() => route.openSession({ ...request, apiKey }));
                 eager.push(session.transport);
+                assessment.validate(session);
                 offers = [{ lazy: false, session }];
               }
               const choices = offers.filter(choice => evaluateSession(route, requestPolicy, choice.session.security).accepted)
@@ -414,7 +443,8 @@ export function createTeeProvider(definition: ProviderDefinition) {
               if (choices.length) groups.push({ route, choices, decision });
             } catch (error) {
               signal.throwIfAborted();
-              const rejected = error instanceof RouteRejection && error.security.route === route.id ? assessRoute(requestPolicy, error.security) : undefined;
+              const rejected = error instanceof RouteRejection && error.security.route === route.id &&
+                (!route.plan || assessment.rejected(error.security)) ? assessRoute(requestPolicy, error.security) : undefined;
               const notes = error instanceof RouteFailure && error.route === route.id ? error.notes : undefined;
               const cause = upstreamOf(error);
               if (cause) causes.push(cause);
@@ -573,7 +603,7 @@ export function createTeeProvider(definition: ProviderDefinition) {
 
   function selectableCatalog() {
     if (definition.routes) return visibleCatalog().filter(entry => definition.routes!.some(route =>
-      (!route.modelIds || route.modelIds.includes(entry.id)) && (visibility === "all" || routeAvailable(route, entry)) && assessRoute(parsePolicy(mode), route.potential).accepted));
+      (!route.modelIds || route.modelIds.includes(entry.id)) && (visibility === "all" || routeAvailable(route, entry)) && preflight(route, parsePolicy(mode)).accepted));
     if (parsePolicy(mode).code !== "public-release") return visibleCatalog().filter(entry => visibility === "all" || entry.sdkTransportAvailable !== false);
     if (parsePolicy(mode).code === "public-release") return parsePolicy(mode).egress === "none" ? [] : visibleCatalog().filter(entry => profilesByModel.has(entry.id));
     return [];
@@ -627,24 +657,37 @@ export function createTeeProvider(definition: ProviderDefinition) {
       let modelIds: string[] = [];
       const models = await fetchCatalog(signal, value => { modelIds = entries(value).map(raw => raw.id as string); });
       const routes = (definition.routes ?? []).map(route => ({
-        id: route.id, potential: structuredClone(route.potential),
+        id: route.id, canAppraise: (policy: SecurityPolicy) => preflight(route, policy).accepted,
         async appraise(id: string, mode: string, signal: AbortSignal) {
           signal.throwIfAborted();
+          assessedRejections.delete(signal);
           const model = canonicalModel(models, { id, provider: definition.id });
           if (route.modelIds && !route.modelIds.includes(id)) throw new ModelUnavailable("route.modelIds");
           if (!routeAvailable(route, model)) throw new TeeError("TEE_MODEL_TRANSPORT_UNAVAILABLE");
           if (!apiKey) throw new TeeError("TEE_API_KEY_REQUIRED");
           const policy = parsePolicy(mode);
           if (policy.verifier !== "local" || policy.appraisal !== "per-request") throw new TeeError("TEE_POLICY_INVALID");
-          if (!assessRoute(policy, route.potential).accepted) throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
-          const session = await route.openSession({ apiKey, signal, model: structuredClone(model), policy });
+          if (!preflight(route, policy).accepted) throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
+          const assessment = beginAssessment(route.plan, model.id, false, policy);
+          const session = await assessment.run(() => route.openSession({ apiKey, signal, model: structuredClone(model), policy }))
+            .catch(error => {
+              signal.throwIfAborted();
+              if (error instanceof RouteRejection && error.security.route === route.id &&
+                  assessment.rejected(error.security) && !assessRoute(policy, error.security).accepted)
+                throw policyRejection(signal, error.security);
+              throw error;
+            });
           try {
             signal.throwIfAborted();
+            assessment.validate(session);
             if (session.security.route !== route.id) throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
-            if (!evaluateSession(route, policy, session.security).accepted) throw new RouteRejection(session.security);
             checkAdmission(session.admission, model);
             checkEndpoint(session.transport.baseUrl ?? definition.baseUrl);
             if (expired(session.transport)) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
+            if (!evaluateSession(route, policy, session.security).accepted) {
+              if (route.plan) throw policyRejection(signal, session.security);
+              throw new RouteRejection(session.security);
+            }
             return { security: structuredClone(session.security), checkedAt: session.admission?.checkedAt ?? Date.now() };
           } finally { session.transport.dispose?.(); }
         },

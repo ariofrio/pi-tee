@@ -1,9 +1,11 @@
 import { randomBytes } from "node:crypto";
-import { assessRoute, entries, fetchUpstream, MAX_REQUEST_BYTES, readBoundedBody, record, RouteRejection, TeeError, webPkiTlsFetch, withAbort,
+import { assessRoute, compareRoutes, deriveSecurity, evidencePlan, optimalCandidate, entries, fetchUpstream, MAX_REQUEST_BYTES, readBoundedBody, record, RouteRejection, TeeError, webPkiTlsFetch, withAbort,
   type RouteSecurity, type SecurityPolicy, type SdkTransport } from "pi-tee-core";
 import { CHUTES_API_URL, CHUTES_BASE_URL, parseChutesCatalog, UUID } from "./catalog.js";
 import { createE2eeRequest, decryptE2eeStream } from "./crypto.js";
 import { base64, verifyChutesInstance, type CpuSeams } from "./evidence.js";
+
+export const CHUTES_CHECKS = evidencePlan({ anchor: "worker", required: [], optional: ["imageBinding", "deviceCommitment"], devices: "unsupported" });
 
 export interface ChutesSeams { fetch?: typeof globalThis.fetch; invoke?: typeof globalThis.fetch; cpu?: CpuSeams }
 
@@ -127,14 +129,14 @@ export async function openChutesTransport(apiKey: string, model: string, signal:
       let rating: Awaited<ReturnType<typeof verifyChutesInstance>>;
       try { rating = await verifyChutesInstance(evidence, publicKey, nonce, bound, seams.cpu, { chuteId: chute, configId: item.config_id }); }
       catch { bound.throwIfAborted(); continue; }
-      const security: RouteSecurity = { route: "chutes-e2ee", provider: "Chutes", cpuVerified: true,
-        code: 3, host: rating.host, gpu: 3, egress: 3,
+      const security = deriveSecurity(CHUTES_CHECKS, { route: "chutes-e2ee", provider: "Chutes",
         observed: [...rating.observed, `Selected instance ${id}; fresh nonce, ML-KEM-768 key and host TLS SPKI authenticated locally.`,
           "Reported GPUs do not establish the full serving set; GPU reports are not appraised and NRAS is not used.",
-          ...rateWaited === undefined ? [] : [`Waited ${Math.ceil(rateWaited / 1000)} s for Chutes' evidence rate limit (Retry-After) before a fresh challenge.`]] };
+          ...rateWaited === undefined ? [] : [`Waited ${Math.ceil(rateWaited / 1000)} s for Chutes' evidence rate limit (Retry-After) before a fresh challenge.`]] },
+        { model, expiresAt: Math.floor(Math.min(invocationExpiry, challengeAt + 60000)), hosts: [rating.host], verified: rating.workloadBound ? ["imageBinding", "deviceCommitment"] : [] });
       if (!assessRoute(policy, security).accepted) { rejected ??= security; continue; }
-      if (!chosen || rating.host < chosen.security.host) chosen = { id, publicKey, token: item.nonces[0], challengeAt, security };
-      if (rating.host === 1) break;
+      if (!chosen || compareRoutes(security, chosen.security) < 0) chosen = { id, publicKey, token: item.nonces[0], challengeAt, security };
+      if (optimalCandidate(CHUTES_CHECKS, policy, chosen.security)) break;
     }
     if (!chosen) { if (rejected) throw new RouteRejection(rejected); throw unavailable ?? new TeeError("TEE_ATTESTATION_REJECTED"); }
     const expiresAt = Math.floor(Math.min(invocationExpiry, chosen.challengeAt + 60000));

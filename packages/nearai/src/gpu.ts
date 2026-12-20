@@ -1,5 +1,7 @@
-import { gpuVersionsAllowed, checkGpuAppraisal, GPU_POLICIES, runNvidiaVerifier, TeeError, type GpuPolicyTable } from "pi-tee-core";
+import { evidencePlan, gpuVersionsAllowed, checkGpuAppraisal, GPU_POLICIES, runNvidiaVerifier, TeeError, type GpuPolicyTable } from "pi-tee-core";
 import type { ModelAttestationPolicy, ModelAttestationVerifiers, TdxQuoteVerifier } from "@nearai/inference-sdk/node";
+
+export const NEAR_CHECKS = evidencePlan({ anchor: "worker", required: [], devices: "diagnostic" });
 
 const MAX_PAYLOAD_CHARACTERS = 2 * 1024 * 1024;
 const MAX_GPUS = 8;
@@ -32,7 +34,7 @@ export async function checkNearGpuEvidence(payload: string, options: { signal: A
 }
 
 /** Optional, local status details. Coverage is unknown, so these cannot upgrade NEAR above G3. */
-export async function observeNearGpuEvidence(payload: string, nonce: string, options: { signal: AbortSignal; run?: Runner }): Promise<string[]> {
+export async function observeNearGpuEvidence(payload: string, nonce: string, options: { signal: AbortSignal; run?: Runner }): Promise<{ status: "verified" | "unverified"; observed: string[] }> {
   try {
     const parsed = JSON.parse(payload);
     if (parsed.nonce !== nonce) throw new TeeError("TEE_GPU_POLICY_REJECTED");
@@ -55,10 +57,10 @@ export async function observeNearGpuEvidence(payload: string, nonce: string, opt
       if (floor && !gpuVersionsAllowed(GPU_POLICIES, c.hwmodel, driver, vbios)) observed.push("Reported GPU firmware is below pi-tee's local floors");
       if (typeof driver === "string" && driver.startsWith("570.")) observed.push("GPU driver branch R570 has no fix in NVIDIA's May 2026 bulletin");
     }
-    return [...new Set(observed)];
+    return { status: "verified", observed: [...new Set(observed)] };
   } catch {
     options.signal.throwIfAborted();
-    return ["Local GPU detail appraisal did not establish authenticated device details; route remains G3"];
+    return { status: "unverified", observed: ["Local GPU detail appraisal did not establish authenticated device details; route remains G3"] };
   }
 }
 

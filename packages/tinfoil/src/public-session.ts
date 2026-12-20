@@ -1,11 +1,11 @@
 import { randomInt } from "node:crypto";
 import { connect as netConnect } from "node:net";
-import { assessRoute, compareRoutes, parsePolicy, withAbort, RouteRejection, TeeError, type SecurityPolicy, type PublicBuildProfile, type PublicRouteCandidate, type SdkTransport } from "pi-tee-core";
+import { bindAssessment, assessRoute, compareRoutes, EligibilityFailure, optimalCandidate, parsePolicy, withAbort, RouteRejection, TeeError, type SecurityPolicy, type PublicBuildProfile, type PublicRouteCandidate, type SdkTransport } from "pi-tee-core";
 import { REPLICA_PICK_MS, ReplicaPolicyRejection, type Replica, type replicaPicker } from "./replica.js";
 import { openEncryptedWorkerTransport } from "./direct.js";
 import { PUBLIC_BUILD_AUTHORITY_POLICY_DIGEST, PUBLIC_BUILD_PROFILE_ID } from "./public-policy.js";
 import { appraiseWorker } from "./worker-appraisal.js";
-import { classicRepo, WORKER_MODELS } from "./worker-profile.js";
+import { classicRepo, WORKER_CHECKS, WORKER_MODELS } from "./worker-profile.js";
 import { discoverTinfoilWorkers } from "./worker-discovery.js";
 
 // Requests address this canonical endpoint; the transport dials only the
@@ -114,7 +114,7 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
     let claimed = false;
     const available = () => !claimed && !parent.aborted && !callerExpired() && Date.now() < keys.publicBuild.expiresAt - (cached ? REUSE_MARGIN_MS : 0)
       && (!cached || reusable.get(reuseKey!) === entry);
-    return { ...entry, keys, available, claim() {
+    return { ...entry, keys, leaseIdentity: entry.keys, available, claim() {
       parent.throwIfAborted();
       if (!available()) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
       claimed = true;
@@ -141,11 +141,11 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
   let claimedTag: string | undefined, expectedV3: boolean | undefined;
   const discover = deps.discover ?? (async (model: string, signal: AbortSignal) => {
     const repository = classicRepo(model);
-    if (!repository || requiredGeneration === "v3") throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
+    if (!repository || requiredGeneration === "v3") throw new EligibilityFailure("route");
     const workers = await discoverTinfoilWorkers({ model, repository, signal });
     claimedTag = workers[0]?.claimedTag;
     expectedV3 = workers[0]?.project !== undefined;
-    if (expectedV3) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
+    if (expectedV3) throw new EligibilityFailure("route");
     return workers.map(candidate => candidate.host);
   });
   const reachable = deps.reachable ?? reachableHosts;
@@ -204,7 +204,7 @@ export async function collectPublicWorkers(model: string, parent: AbortSignal, d
       if (outOfTime() || performance.now() >= cutoff) break;
       qualified.push(worker);
       // G3 is the best possible reported GPU level when appraisal is unchecked.
-      if (keys.security.host === 1 && (keys.security.gpu === 1 || policy.gpu === "unchecked")) break;
+      if (optimalCandidate(WORKER_CHECKS, policy, keys.security)) break;
     } catch (error) {
       checkCaller();
       if (outOfTime() || performance.now() >= cutoff) break;
@@ -270,7 +270,7 @@ export function deferWorker(signal: AbortSignal, worker: Awaited<ReturnType<type
   security: PublicRouteCandidate["security"], model: string, profile: string, authorityPolicyDigest: string,
   open: () => Promise<SdkTransport>): PublicRouteCandidate {
   const { platform: _platform, gpus: _gpus, ...admission } = worker.keys.publicBuild;
-  return {
+  return bindAssessment<PublicRouteCandidate>({
     security, admission: { profile, model, authorityPolicyDigest, ...admission },
     available: worker.available,
     async openTransport() {
@@ -278,13 +278,13 @@ export function deferWorker(signal: AbortSignal, worker: Awaited<ReturnType<type
       try { return reuseAfterCompleteResponse(signal, await open(), settle); }
       catch (error) { settle(false); throw error; }
     },
-  };
+  }, worker.leaseIdentity);
 }
 
 export async function openBestWorker(candidates: readonly PublicRouteCandidate[]) {
   const best = candidates.find(candidate => candidate.available());
   if (!best) throw new TeeError("TEE_PUBLIC_SESSION_REJECTED");
-  return { security: best.security, admission: best.admission, transport: await best.openTransport() };
+  return bindAssessment({ security: best.security, admission: best.admission, transport: await best.openTransport() });
 }
 
 export async function appraiseDirectCandidates(signal: AbortSignal, model: string, policy: SecurityPolicy, selection: WorkerSelection = { dispatch: false }) {

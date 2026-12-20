@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeContext } from "@earendil-works/pi-ai/compat";
-import { formatProviderReport, TeeError } from "pi-tee-core";
+import { deriveSecurity, formatProviderReport, TeeError } from "pi-tee-core";
+import { NEAR_CHECKS } from "../packages/nearai/src/gpu.js";
 import { createNearProvider } from "../packages/nearai/src/index.js";
+
+function gatewayResult(model: string, host: 1 | 2) {
+  return deriveSecurity(NEAR_CHECKS, { route: "near-gateway", provider: "NEAR", observed: [] },
+    { model, hosts: [host], verified: [] });
+}
 
 const glm = "z-ai/glm-5.3-flash", qwen = "Qwen/Qwen3.6-35B-A3B-FP8";
 const raw = (id: string, tools = true) => ({ id, name: id, context_length: 8192, supported_features: tools ? ["tools"] : [], output_modalities: ["text"] });
@@ -55,7 +61,7 @@ test("Direct retirement leaves only an independently qualifying gateway, with no
         approve() { assert.fail("No approval on failure"); }, close() {},
       } }),
       openSdkTransport: async () => ({
-        security: { route: "near-gateway", provider: "NEAR", cpuVerified: true, code: 3, host, gpu: 3, egress: 3, observed: [] },
+        security: gatewayResult(model, host),
         fetch: async (input, init) => {
           sends.push(new Request(input, init));
           return new Response(null, { status: 503 });
@@ -163,7 +169,7 @@ test("NEAR appraises concurrently, prefers Direct H1 to Gateway H2 and breaks ti
         else await Promise.resolve();
         gatewayPending = false;
         return {
-          security: { route: "near-gateway", provider: "NEAR", cpuVerified: true, code: 3, host: gatewayHost, gpu: 3, egress: 3, observed: [] },
+          security: gatewayResult(glm, gatewayHost),
           dispose: () => { gatewayClosed++; },
           fetch: async () => { seam.sends.push("gateway"); throw Error("synthetic inference boundary"); },
         };
@@ -212,7 +218,7 @@ test("slow Direct hosts share a budget and close before the qualifying Gateway s
     openSdkTransport: async () => {
       events.push("gateway appraisal");
       return {
-        security: { route: "near-gateway", provider: "NEAR", cpuVerified: true, code: 3, host: 1, gpu: 3, egress: 3, observed: [] },
+        security: gatewayResult(glm, 1),
         fetch: async () => { events.push("gateway send"); return new Response(null, { status: 503 }); },
       };
     },
@@ -236,7 +242,7 @@ test("cancelling concurrent NEAR appraisal disposes even a late Gateway session 
     openSdkTransport: async ({ signal }) => {
       await new Promise<void>(resolve => signal.addEventListener("abort", () => setImmediate(resolve), { once: true }));
       return {
-        security: { route: "near-gateway", provider: "NEAR", cpuVerified: true, code: 3, host: 1, gpu: 3, egress: 3, observed: [] },
+        security: gatewayResult(glm, 1),
         fetch: async () => { sends++; throw Error(); }, dispose: () => { gatewayClosed++; },
       };
     },

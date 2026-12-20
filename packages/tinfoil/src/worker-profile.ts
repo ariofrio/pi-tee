@@ -2,7 +2,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isMainThread } from "node:worker_threads";
-import { assessRoute, TeeError, type SecurityPolicy } from "pi-tee-core";
+import { canAppraise, EligibilityFailure, evidencePlan, TeeError, type SecurityPolicy } from "pi-tee-core";
 import { V3_PROFILE_MODELS } from "./wasm-artifacts.js";
 
 // Only classic workers have a per-model publisher. The v3 catalog projection
@@ -13,14 +13,19 @@ export const CLASSIC_MODELS = Object.freeze({
   "deepseek-v4-1-flash": "tinfoilsh/confidential-deepseek-v4-1-flash",
   "glm-5-3": "tinfoilsh/confidential-glm5-3-nvfp4",
 });
+// Both worker helpers require the complete hosted release and handling profile.
+// Device count and section binding come from that same authenticated guest.
+export const WORKER_PROOFS = Object.freeze(["publicClosure", "metadataOnly", "deviceCommitment"] as const);
+export const WORKER_CHECKS = evidencePlan({
+  anchor: "worker", required: WORKER_PROOFS, optional: ["servingInventory"], devices: "appraised",
+});
 // Complete applicable gateway suites only (docs/evidence/tinfoil/2026-12-19-v3-gateway.md).
 // Receipt hashes identify the qualification evidence, never deployed builds.
 export const V3_GATEWAY_QUALIFICATION = Object.freeze({
   node: "26.15.0", platform: "linux", arch: "x64", pi: "1.0.4",
   dispatchCli: Object.freeze(["dist/cli.js", "dist/bundle/cli.js"]),
   policy: "public-builds,egress=metadata", verifier: "local", appraisal: "per-request", requiresLocalGpuAppraisal: true,
-  security: Object.freeze({ route: "tinfoil-gateway", workerGeneration: "v3", provider: "Tinfoil", cpuVerified: true,
-    code: 1, host: 1, gpu: 1, egress: 2, build: 3, review: 3, observed: Object.freeze([]) } as const),
+  checks: WORKER_CHECKS,
   fullSuites: Object.freeze({
     "inkling-2-small": "f47547f33e99b1cea5db9ea25838520f60d4d2ae9f306fb68223b532cf4163fc",
     "kimi-k3-1-pro": "a9a2aef15d25d09886285aeaae952788177f041bf6f69bc0b94b285a41d4beec",
@@ -70,11 +75,17 @@ function qualifiedPi(dispatch: boolean) {
   } catch { return false; }
 }
 
+function blockedGate(model: unknown, dispatch: boolean) {
+  if (!v3Model(model)) return "profile";
+  if (!Object.hasOwn(V3_GATEWAY_QUALIFICATION.fullSuites, model)) return "suite";
+  if (process.release.name !== "node" || process.versions.bun || process.versions.electron || process.versions.deno ||
+      process.platform !== V3_GATEWAY_QUALIFICATION.platform || process.arch !== V3_GATEWAY_QUALIFICATION.arch ||
+      process.versions.node !== V3_GATEWAY_QUALIFICATION.node || process.version !== "v" + V3_GATEWAY_QUALIFICATION.node ||
+      !qualifiedPi(dispatch)) return "runtime";
+}
+
 export function qualifiedV3Gateway(model: unknown, dispatch = false) {
-  return process.release.name === "node" && !process.versions.bun && !process.versions.electron && !process.versions.deno &&
-    process.platform === V3_GATEWAY_QUALIFICATION.platform && process.arch === V3_GATEWAY_QUALIFICATION.arch &&
-    process.versions.node === V3_GATEWAY_QUALIFICATION.node && process.version === "v" + V3_GATEWAY_QUALIFICATION.node &&
-    v3Model(model) && Object.hasOwn(V3_GATEWAY_QUALIFICATION.fullSuites, model) && qualifiedPi(dispatch);
+  return blockedGate(model, dispatch) === undefined;
 }
 
 export function requireV3Dispatch(model: string) {
@@ -82,9 +93,10 @@ export function requireV3Dispatch(model: string) {
 }
 
 export function requireV3Gateway(model: string, policy: SecurityPolicy, dispatch = false) {
-  if (!qualifiedV3Gateway(model, dispatch)) throw new TeeError("TEE_V3_QUALIFICATION_PENDING");
+  const gate = blockedGate(model, dispatch);
+  if (gate) throw new EligibilityFailure(gate);
   if (policy.verifier !== V3_GATEWAY_QUALIFICATION.verifier || policy.gpu === "unchecked" ||
-      !assessRoute(policy, V3_GATEWAY_QUALIFICATION.security).accepted) throw new TeeError("TEE_POLICY_ROUTE_REJECTED");
+      !canAppraise(WORKER_CHECKS, policy)) throw new EligibilityFailure("mode");
 }
 
 export const WORKER_MODELS = Object.freeze([...new Set([...V3_PROFILE_MODELS, ...Object.keys(CLASSIC_MODELS)])]);

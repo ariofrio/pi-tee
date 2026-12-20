@@ -4,6 +4,8 @@ export interface RouteSecurity {
   route: string;
   provider: string;
   cpuVerified: boolean;
+  /** Sanitized diagnostics only; never accepted as proof by admission. */
+  evidence?: import("./evidence.js").Criteria;
   /** Worker verifier path that authenticated this evidence, not a discovery hint. */
   workerGeneration?: "classic" | "v3";
   /** This appraised path requires checked local GPU evidence even for flexible callers. */
@@ -84,7 +86,10 @@ export class RouteRejection extends RouteFailure {
   readonly security: RouteSecurity;
   constructor(security: RouteSecurity, notes: readonly string[] = []) {
     super(security.route, "TEE_POLICY_ROUTE_REJECTED", notes);
-    this.security = Object.freeze(structuredClone(security));
+    const copy = structuredClone(security);
+    // Preserve the immutable in-process handle, not a serialized imitation.
+    if (security.evidence && Object.isFrozen(security.evidence)) copy.evidence = security.evidence;
+    this.security = Object.freeze(copy);
   }
 }
 
@@ -100,12 +105,10 @@ export interface RouteDecision {
 }
 export const ROUTE_AXES = ["code", "host", "gpu", "egress"] as const;
 
-/** Verified means client-checked hardware/manufacturer signatures or output of
- * A1-verified code. Data assembled by code below A1 is unverified. Catalog
- * metadata and provider-assembled coverage cannot establish actual levels. */
-export function assessRoute(policy: SecurityPolicy, route: RouteSecurity): Omit<RouteDecision, "picked"> {
+export type Thresholds = Pick<RouteSecurity, "code" | "host" | "gpu" | "egress" | "build" | "review" | "requiresLocalGpuAppraisal">;
+
+export function thresholdFailures(policy: SecurityPolicy, route: Thresholds) {
   const failures: string[] = [];
-  if (!route.cpuVerified) failures.push("CPU evidence was not verified; route is out of scope");
   for (const axis of ROUTE_AXES) {
     const actual = route[axis];
     if (!Number.isInteger(actual) || actual < 1 || actual > 3 || actual > POLICY_VALUES[axis].indexOf(policy[axis] as never) + 1) failures.push(`${axis} level ${actual} exceeds ${axis}=${policy[axis]}`);
@@ -120,6 +123,15 @@ export function assessRoute(policy: SecurityPolicy, route: RouteSecurity): Omit<
       if (level === undefined || !Number.isInteger(level) || level < 1 || level > (axis === "build" ? 4 : 3) || level > POLICY_VALUES[axis].indexOf(policy[axis] as never) + 1) failures.push(`${axis} does not meet ${policy[axis]}`);
     }
   }
+  return failures;
+}
+
+/** Verified means client-checked hardware/manufacturer signatures or output of
+ * A1-verified code. Data assembled by code below A1 is unverified. Catalog
+ * metadata and provider-assembled coverage cannot establish actual levels. */
+export function assessRoute(policy: SecurityPolicy, route: RouteSecurity): Omit<RouteDecision, "picked"> {
+  const failures = thresholdFailures(policy, route);
+  if (route.cpuVerified !== true) failures.unshift("CPU evidence was not verified; route is out of scope");
   const gaps: string[] = [];
   const trusts: string[] = ["Intel, AMD and NVIDIA as manufacturers; your machine and Pi"];
   if (policy.verifier === "nras" && route.gpu < 3) {
@@ -151,7 +163,7 @@ export function assessRoute(policy: SecurityPolicy, route: RouteSecurity): Omit<
 }
 
 /** Negative means left is stronger. B/S are admission refinements, not tie-break axes. */
-export function compareRoutes(left: RouteSecurity, right: RouteSecurity): number {
+export function compareRoutes(left: RouteSecurity | Thresholds, right: RouteSecurity | Thresholds): number {
   for (const axis of ROUTE_AXES) if (left[axis] !== right[axis]) return left[axis] - right[axis];
   return 0;
 }

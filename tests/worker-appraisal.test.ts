@@ -23,7 +23,10 @@ test("unchecked GPUs skip verifier delivery; helper host floors still gate H2", 
       },
     });
     if (current) await assert.rejects(request, /TEE_CPU_POLICY_REJECTED/);
-    else { const result = await request; assert.equal(result.security.host, 2); assert.equal(result.security.gpu, 3); assert.match(result.security.observed.join(" "), /not requested/); }
+    else { const result = await request; assert.equal(result.security.host, 2); assert.equal(result.security.gpu, 3);
+      assert.equal(result.security.evidence?.servingInventory, "not_checked");
+      assert.equal(result.security.evidence?.deviceCommitment, "verified");
+      assert.match(result.security.observed.join(" "), /not requested/); }
     assert.equal(helperCalls, 1);
   }
 });

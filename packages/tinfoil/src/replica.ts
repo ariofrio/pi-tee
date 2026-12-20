@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { fetchUpstream, readBoundedBody, TeeError, withAbort } from "pi-tee-core";
+import { recordFailure, fetchUpstream, readBoundedBody, TeeError, withAbort } from "pi-tee-core";
 import type { appraiseWorker } from "./worker-appraisal.js";
 import { v3Model } from "./worker-profile.js";
 
@@ -76,7 +76,7 @@ export function replicaPicker(model: string, verify: (evidence: Evidence) => Ret
       if (error instanceof ReplicaPolicyRejection) stopped = false;
       if (error instanceof TeeError && error.code === "TEE_CPU_POLICY_REJECTED" && !error.upstream && !error.cause) {
         stopped = false;
-        throw new ReplicaPolicyRejection("TEE_CPU_POLICY_REJECTED");
+        throw recordFailure(new ReplicaPolicyRejection("TEE_CPU_POLICY_REJECTED"), "cpuPolicy", true);
       }
       throw error;
     }

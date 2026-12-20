@@ -1,8 +1,8 @@
-import { authenticateResponse, TeeError, withAbort, type runNvidiaVerifier, type SdkTransport, type RouteSecurity } from "pi-tee-core";
+import { deriveSecurity, authenticateResponse, TeeError, withAbort, type runNvidiaVerifier, type SdkTransport, type RouteSecurity } from "pi-tee-core";
 import { createNearCpuVerifier, type NearHostRating } from "./cpu.js";
 import { NearDirectChannel } from "./direct-channel.js";
 import { NearSnpEvidence } from "./dstack.js";
-import { nearModelVerification, observeNearGpuEvidence } from "./gpu.js";
+import { NEAR_CHECKS, nearModelVerification, observeNearGpuEvidence } from "./gpu.js";
 import { NEAR_DIRECT_HOST } from "./discovery.js";
 
 export interface NearDirectTarget { model: string; hostname: string }
@@ -20,9 +20,10 @@ export async function openDirectNearTransport(apiKey: string, signal: AbortSigna
   // GPU reports provide optional local status details; NEAR remains G3.
   const hostRatings: NearHostRating[] = [];
   const observed: string[] = [];
+  const diagnostics: ("verified" | "unverified")[] = [];
   const snp = new NearSnpEvidence();
   const tdxQuote = createNearCpuVerifier({ ...seams.cpu, signal, comparison, snp, onRating: rating => hostRatings.push(rating) });
-  const appraisals = new Map<string, Promise<string[]>>();
+  const appraisals = new Map<string, ReturnType<typeof observeNearGpuEvidence>>();
   class BoundEvidence extends DirectAttestationClient {
     override fetchModelAttestations() {
       return this.fetchModelAttestationsWithOptions({ signingAlgo: "ed25519", includeSpkiFingerprint: true });
@@ -45,11 +46,13 @@ export async function openDirectNearTransport(apiKey: string, signal: AbortSigna
       }
       const strip = async (attestation: typeof fetched.servingAttestation) => {
         const { nvidiaPayload, ...cpuEvidence } = attestation;
-        if (nvidiaPayload) {
+        if (typeof nvidiaPayload === "string") {
           let appraisal = appraisals.get(nvidiaPayload);
           if (!appraisal) appraisals.set(nvidiaPayload, appraisal = observeNearGpuEvidence(nvidiaPayload, fetched.clientBinding.nonce, { signal, run: seams.runNvidiaVerifier }));
-          observed.push(...await appraisal);
-        }
+          const result = await appraisal;
+          diagnostics.push(result.status);
+          observed.push(...result.observed);
+        } else if (nvidiaPayload != null) diagnostics.push("unverified");
         return cpuEvidence;
       };
       return { ...fetched, servingAttestation: await strip(fetched.servingAttestation), attestations: await Promise.all(fetched.attestations.map(strip)) };
@@ -75,10 +78,9 @@ export async function openDirectNearTransport(apiKey: string, signal: AbortSigna
     if (!hostRatings.length) throw new TeeError("TEE_CPU_POLICY_REJECTED");
   } catch (error) { channel.close(); throw error; }
   return {
-    security: { route: "near-direct", provider: "NEAR", cpuVerified: true, code: 3,
-      host: hostRatings.some(r => r.host === 2) ? 2 : 1, gpu: 3, egress: 3,
+    security: deriveSecurity(NEAR_CHECKS, { route: "near-direct", provider: "NEAR",
       observed: [...new Set([`Direct endpoint: ${target.hostname}; model: ${target.model}.`, ...hostRatings.flatMap(r => r.observed), ...observed, "Shared NEAR endpoint and response keys do not identify exclusive serving-instance custody"])],
-    },
+    }, { model: target.model, expiresAt: challengeAt + 300_000, hosts: hostRatings.map(r => r.host), verified: [], diagnostics }),
     baseUrl, expiresAt: challengeAt + 300_000, dispose: () => channel.close(),
     fetch: async (input, init) => {
       const controller = new AbortController();

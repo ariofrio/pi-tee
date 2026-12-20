@@ -143,6 +143,8 @@ test("native Chutes dispatch seals prompt, tools and reasoning before the unatte
     }
     const levels = integration.getReport().routeDecisions![0]!.security!;
     assert.deepEqual([levels.code, levels.host, levels.gpu, levels.egress], [3, 1, 3, 3]);
+    assert.equal(levels.evidence?.deviceCommitment, "unverified");
+    assert.equal(levels.evidence?.devices, "unsupported");
     assert.ok(integration.getReport().assumptions.some(s => s.includes("X-E2E-Nonce")));
   } finally { await f.remove(); }
 });
@@ -289,6 +291,9 @@ test("VM image 1.6.0 evidence binds the nonce and key through its workload layou
     assert.equal(result.stopReason, "stop", result.errorMessage);
     const levels = integration.getReport().routeDecisions![0]!.security!;
     assert.deepEqual([levels.code, levels.host, levels.gpu, levels.egress], [3, 1, 3, 3]);
+    assert.equal(levels.evidence?.deviceCommitment, "verified");
+    assert.equal(levels.evidence?.servingInventory, "unsupported");
+    assert.equal(levels.evidence?.imageBinding, "verified");
     assert.ok(levels.observed.some(line => line.includes(`sha256:${"ab".repeat(32)}`) && line.includes("launch-config-1")));
   } finally { await f.remove(); }
 });

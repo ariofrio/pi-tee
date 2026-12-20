@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { fetchUpstream, parsePolicy, readBoundedBody, TeeError, type RouteSecurity, type SdkTransport, type SecurityPolicy } from "pi-tee-core";
+import { bindAssessment, deriveSecurity, evidencePlan, fetchUpstream, parsePolicy, readBoundedBody, TeeError, type RouteSecurity, type SdkTransport, type SecurityPolicy } from "pi-tee-core";
 import { TINFOIL_BASE_URL } from "./catalog.js";
 import { openEncryptedWorkerTransport } from "./direct.js";
 import { verifyPublicBuildArtifacts } from "./public-build.js";
@@ -15,10 +15,7 @@ const ROUTER_LIMITATIONS = [
   "Sends once over TLS pinned to the attested router key; a key rotation or any other failure ends the dispatch without a resend.",
 ];
 
-export const ROUTER_POTENTIAL: RouteSecurity = Object.freeze({
-  route: "tinfoil-router", provider: "Tinfoil", cpuVerified: true, code: 3, host: 3, gpu: 3, egress: 3,
-  observed: ["The router's own release and CPU are appraised under a fresh nonce before each dispatch.", ...ROUTER_LIMITATIONS],
-});
+export const ROUTER_CHECKS = evidencePlan({ anchor: "router", required: ["componentRelease"], devices: "unsupported" });
 
 export type RouterSeams = { evidenceFetch?: typeof globalThis.fetch; verifyArtifacts?: typeof verifyPublicBuildArtifacts; wireFetch?: typeof globalThis.fetch };
 
@@ -54,16 +51,16 @@ export async function appraiseRouter(options: { signal: AbortSignal; policy?: Se
   const expiresAt = Math.min(checkedAt + 60000, challengeAt + 300000,
     Date.parse(build.codeFreshness) + 7 * 86400000, Date.parse(build.platformFreshness) + 7 * 86400000);
   requireCondition(Number.isSafeInteger(expiresAt) && expiresAt > checkedAt, "TEE_PUBLIC_SESSION_REJECTED");
-  const security: RouteSecurity = { ...ROUTER_POTENTIAL, observed: [
+  const security = deriveSecurity(ROUTER_CHECKS, { route: "tinfoil-router", provider: "Tinfoil", observed: [
     `${ROUTER_HOST}: ${ROUTER_REPO} ${build.tag} on ${build.platform} (machine policy ${build.machinePolicy}, router component H${build.hostLevel}), appraised under a fresh nonce with the manufacturer's revocation list and pi-tee's firmware floors. Its release is checked against the public tagged workflow on GitHub-hosted runners.`,
     ...(build.hostLevel === 2 ? ["Router firmware is below local floors; authenticated publisher minima and guest restrictions still passed."] : []),
     ...ROUTER_LIMITATIONS,
-  ] };
+  ] }, { expiresAt, hosts: [build.hostLevel], verified: ["componentRelease"] });
   return { tls: tls.data as string, hpke: hpke.data as string, expiresAt, security };
 }
 
 export async function openRatedRouterTransport(signal: AbortSignal, policy: SecurityPolicy, seams: RouterSeams = {}): Promise<{ security: RouteSecurity; transport: SdkTransport }> {
   const { wireFetch, ...appraisal } = seams;
   const router = await appraiseRouter({ signal, policy, ...appraisal });
-  return { security: router.security, transport: await openEncryptedWorkerTransport(signal, ROUTER_HOST, router, router.expiresAt, TINFOIL_BASE_URL, wireFetch) };
+  return bindAssessment({ security: router.security, transport: await openEncryptedWorkerTransport(signal, ROUTER_HOST, router, router.expiresAt, TINFOIL_BASE_URL, wireFetch) });
 }

@@ -1,6 +1,6 @@
-import { createTeeProvider, resolvePolicy, TeeError, type PolicyMode } from "pi-tee-core";
+import { bindAssessment, createTeeProvider, resolvePolicy, TeeError, type PolicyMode } from "pi-tee-core";
 import { CHUTES_BASE_URL, parseChutesCatalog } from "./catalog.js";
-import { openChutesTransport, type ChutesSeams } from "./transport.js";
+import { CHUTES_CHECKS, openChutesTransport, type ChutesSeams } from "./transport.js";
 export { CHUTES_BASE_URL, parseChutesCatalog } from "./catalog.js";
 
 export const CHUTES_ASSUMPTIONS = [
@@ -20,11 +20,10 @@ export function createChutesProvider(options: { policy?: PolicyMode; catalogFetc
     id: "chutes", name: "Chutes", baseUrl: CHUTES_BASE_URL, apiKeyEnv: "CHUTES_API_KEY", policy,
     parseCatalog: parseChutesCatalog, catalogFetch: options.catalogFetch, requireDeclaredTee: true, assumptions: CHUTES_ASSUMPTIONS,
     openSdkTransport: async () => { throw new TeeError("TEE_POLICY_ROUTE_REJECTED"); },
-    routes: [{ id: "chutes-e2ee", potential: { route: "chutes-e2ee", provider: "Chutes", cpuVerified: true,
-      code: 3, host: 1, gpu: 3, egress: 3, observed: [] },
+    routes: [{ id: "chutes-e2ee", plan: CHUTES_CHECKS,
       openSession: async ({ apiKey, signal, model, policy }) => {
         const transport = await openChutesTransport(apiKey, model.id, signal, policy, options.seams);
-        return { security: transport.security, transport };
+        return bindAssessment({ security: transport.security, transport });
       },
     }],
   });
