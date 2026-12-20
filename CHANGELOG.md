@@ -4,6 +4,8 @@
 
 ### Added
 
+- [Tinfoil v3 verifier](tools/tinfoil-v3/README.md#what-the-source-check-covers): recognize the reviewed v0.1.20 and v0.1.21 engine contexts and a second exact Kimi prefill command. The [metadata disclosure](docs/contracts/tinfoil-public-builds.md#operator-inputs) includes queue and token counts. Complete tagged configuration, verified hardware and existing functional gates remain mandatory.
+
 - [Tinfoil diagnostics](docs/reference/ratings.md#sampling) preserve checked-only failures and identify router CPU policy rejection. [Release discovery](packages/tinfoil/src/v3-artifacts.ts) skips proof lookups for source configs naming another engine image. No profile, approval or trust changes.
 
 - [Evidence-derived ratings](docs/reference/ratings.md#optional-evidence-schema-version-2): opt into per-axis checks and separate eligibility diagnostics with `--evidence`. Shipped adapters derive preflight bounds and actual levels from [shared rules](packages/core/src/evidence.ts). [Synthetic tests](tests/ratings.test.ts) cover incomplete, conflicting and stronger evidence. No new authority, production qualification or network probe.

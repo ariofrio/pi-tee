@@ -52,11 +52,16 @@ func checkoutProof(t *testing.T, root checkout) (sourceProof, string) {
 }
 
 func TestBuildInputsAreClosed(t *testing.T) {
-	for _, tc := range []struct {
+	type build struct {
 		base  checkout
 		check func(sourceProof, string) error
 		data  string
-	}{{guestInputs, sourceProof.guest, "docs"}, {engines[0], sourceProof.engine, "model-configs"}, {engines[1], sourceProof.engine, "model-configs"}} {
+	}
+	cases := []build{{guestInputs, sourceProof.guest, "docs"}}
+	for _, engine := range engines {
+		cases = append(cases, build{engine, sourceProof.engine, "model-configs"})
+	}
+	for _, tc := range cases {
 		check := func(root checkout, valid bool, label string) {
 			t.Helper()
 			proof, id := checkoutProof(t, root)
@@ -85,10 +90,35 @@ func TestBuildInputsAreClosed(t *testing.T) {
 		delete(root, "README.md")
 		check(root, false, "unopened data")
 	}
-	mixed := maps.Clone(engines[0])
-	mixed["vllm"] = engines[1]["vllm"]
-	p, id := checkoutProof(t, mixed)
-	if p.engine(id) == nil {
-		t.Fatal("accepted mixed contexts")
+}
+
+func TestEngineV020(t *testing.T) {
+	// Relative to v0.1.19 the workflow is unchanged, but all three contexts move together.
+	root := maps.Clone(engines[0])
+	root[".github"] = expectedEntry{"040000", "257042e80488dc1eb14675ef47eab068ae4f8a62"}
+	root["sidecar"] = expectedEntry{"040000", "e19f5e5cc1dfbbe1d4ee91048d64c6136ca3cef5"}
+	root["tests"] = expectedEntry{"040000", "69292be6abbd6f309624f12608c0e5caefda165f"}
+	root["vllm"] = expectedEntry{"040000", "8842ccf2ce42d1df240862ff05c93ed89e1eac0d"}
+	proof, id := checkoutProof(t, root)
+	if err := proof.engine(id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEngineRejectsMixedContexts(t *testing.T) {
+	for i, base := range engines {
+		for j, other := range engines {
+			for name, entry := range other {
+				if entry == base[name] {
+					continue
+				}
+				mixed := maps.Clone(base)
+				mixed[name] = entry
+				proof, id := checkoutProof(t, mixed)
+				if proof.engine(id) != badSource {
+					t.Errorf("engine %d with %s from engine %d: expected source rejection", i, name, j)
+				}
+			}
+		}
 	}
 }

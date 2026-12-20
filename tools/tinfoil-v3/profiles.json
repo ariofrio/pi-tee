@@ -541,6 +541,7 @@
   {
     "Models": ["kimi-k3-1-pro"],
     "Primary": "kimi-k3-1-pro",
+    "LongPrefillThreshold": "6144",
     "CPUs": 32,
     "Memory": 1048576,
     "GPUs": 8,

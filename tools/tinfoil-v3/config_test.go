@@ -48,6 +48,54 @@ func syntheticConfig(t *testing.T) []byte {
 	}
 	return v
 }
+func TestKimiPrefillProfile(t *testing.T) {
+	const model = "kimi-k3-1-pro"
+	var p profile
+	for _, candidate := range profiles {
+		if candidate.Primary == model && !strings.Contains(strings.Join(candidate.Command, " "), "--long-prefill-token-threshold") {
+			p = candidate
+			break
+		}
+	}
+	if p.Primary != model {
+		t.Fatal("legacy profile missing")
+	}
+	packs := []pack{
+		{Name: model, Repo: "example/base@" + strings.Repeat("1", 40), MPK: strings.Repeat("a", 64) + "_4096_11111111-1111-4111-8111-111111111111", Schema: 1},
+		{Name: model + "-dspark", Repo: "example/draft@" + strings.Repeat("2", 40), MPK: strings.Repeat("b", 64) + "_8192_22222222-2222-4222-8222-222222222222", Schema: 1},
+	}
+	body, err := json.Marshal(p.expand(model, packs, "1.2.3+gpu@sha256:"+strings.Repeat("3", 64), strings.Repeat("4", 64), "refs/tags/v0.1.21", strings.Repeat("5", 40)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := jsontext.Value(body)
+	if err := old.Canonicalize(); err != nil {
+		t.Fatal(err)
+	}
+	const before = `"--max-num-batched-tokens","8192",`
+	const flag = `"--long-prefill-token-threshold","6144",`
+	add := func(pair string) []byte {
+		return bytes.Replace(old, []byte(before), []byte(before+pair), 1)
+	}
+	next := add(flag)
+	if matchesSource(old, next) || matchesSource(next, old) {
+		t.Fatal("one launch must not witness the other")
+	}
+	for _, raw := range [][]byte{old, next} {
+		if _, err := appraiseConfig(raw, model); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, raw := range [][]byte{add(flag + flag), add(strings.Replace(flag, "6144", "6145", 1)),
+		add(strings.Replace(flag, "threshold", "threshold-adaptive", 1)),
+		bytes.Replace(old, []byte(before), []byte(flag+before), 1),
+		bytes.Replace(next, []byte(`"8192"`), []byte(`"16384"`), 1)} {
+		if _, err := appraiseConfig(raw, model); err != invalidConfig {
+			t.Error("accepted unreviewed launch")
+		}
+	}
+}
+
 func TestProfileIsNotReleaseAuthority(t *testing.T) {
 	raw := syntheticConfig(t)
 	if _, err := appraiseConfig(raw, "gpt-oss-120b"); err != nil {

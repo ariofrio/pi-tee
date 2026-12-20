@@ -250,24 +250,26 @@ var guestInputs = checkout{
 	"tinfoil":           {"040000", "da3fc6766c7c6ff69d4128aa3e505011ec0c6940"},
 }
 
-// Keep the two reviewed context sets coherent, including the workflow
+// Keep each reviewed context set coherent, including the workflow
 // scripts and pre-push test contexts. A config witness is not an engine.
-func engineInputs(github, tests, vllm string) checkout {
+func engineInputs(github, sidecar, tests, vllm string) checkout {
 	return checkout{
 		".github":         {"040000", github},
 		".gitignore":      {"100644", "c18dd8d83ceed1806b50b0aaa46beb7e335fff13"},
 		"LICENSE":         {"100644", "0ad25db4bd1d86c452db3f9602ccdbe172438f52"},
 		"audio":           {"040000", "785db60010bb06361d7cddc673888dd1355c81db"},
 		"docker-bake.hcl": {"100644", "de242ac39b89f7b4c90049fd9090deecf3a6d212"},
-		"sidecar":         {"040000", "f4045fdd587bf9639d3b0568b358b9933efb11cf"},
+		"sidecar":         {"040000", sidecar},
 		"tests":           {"040000", tests},
 		"vllm":            {"040000", vllm},
 	}
 }
 
 var engines = []checkout{
-	engineInputs("ac365175467dafde80f694f124ee8ee2d0f5ce71", "fea4fc5a544b4df554ebf0b934837c2a3e9df52a", "5e71294f4f478d06f9c6055d12041efa2cb55b7b"),
-	engineInputs("257042e80488dc1eb14675ef47eab068ae4f8a62", "3c21c7811d08a922b288505cbe858498892458dd", "dcdee00a845890c93134acb6962d84a2b8cdcc1a"),
+	engineInputs("ac365175467dafde80f694f124ee8ee2d0f5ce71", "f4045fdd587bf9639d3b0568b358b9933efb11cf", "fea4fc5a544b4df554ebf0b934837c2a3e9df52a", "5e71294f4f478d06f9c6055d12041efa2cb55b7b"),
+	engineInputs("257042e80488dc1eb14675ef47eab068ae4f8a62", "f4045fdd587bf9639d3b0568b358b9933efb11cf", "3c21c7811d08a922b288505cbe858498892458dd", "dcdee00a845890c93134acb6962d84a2b8cdcc1a"),
+	engineInputs("257042e80488dc1eb14675ef47eab068ae4f8a62", "e19f5e5cc1dfbbe1d4ee91048d64c6136ca3cef5", "69292be6abbd6f309624f12608c0e5caefda165f", "8842ccf2ce42d1df240862ff05c93ed89e1eac0d"),
+	engineInputs("257042e80488dc1eb14675ef47eab068ae4f8a62", "4ab0e62f00c149c61702dba18a2692b7f465f246", "0166c75aac662a68af38212c28b2aba0790bf0ac", "62fdf67fd96d096c9d8abae039c86902f34381c8"),
 }
 
 func (s sourceProof) engine(commit string) error {

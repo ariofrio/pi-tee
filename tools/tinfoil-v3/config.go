@@ -38,6 +38,19 @@ func init() {
 	if err := json.Unmarshal(profileData, &profiles, json.RejectUnknownMembers(true)); err != nil {
 		panic(err)
 	}
+	// Expand only the exact locally reviewed alternative. Both launches
+	// still require their own complete, release-authenticated config.
+	for _, p := range profiles {
+		if p.LongPrefillThreshold == "" {
+			continue
+		}
+		i := slices.Index(p.Command, "--max-num-batched-tokens")
+		if i < 0 || i+1 >= len(p.Command) {
+			panic("missing prefill budget in local profile")
+		}
+		p.Command = slices.Insert(slices.Clone(p.Command), i+2, "--long-prefill-token-threshold", p.LongPrefillThreshold)
+		profiles = append(profiles, p)
+	}
 }
 
 type pack struct {
@@ -55,6 +68,7 @@ type profile struct {
 	Packs                                  []int
 	Isolated                               bool
 	Paths, Command                         []string
+	LongPrefillThreshold                   string
 	Env                                    jsontext.Value
 }
 
