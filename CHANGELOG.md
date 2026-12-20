@@ -4,7 +4,7 @@
 
 ### Added
 
-- [Tinfoil v3 verifier](tools/tinfoil-v3/README.md#what-the-source-check-covers): recognize the reviewed v0.1.20 and v0.1.21 engine contexts and a second exact Kimi prefill command. The [metadata disclosure](docs/contracts/tinfoil-public-builds.md#operator-inputs) includes queue and token counts. Complete tagged configuration, verified hardware and existing functional gates remain mandatory.
+- [Tinfoil v3 verifier](tools/tinfoil-v3/README.md#what-the-source-check-covers): recognize the reviewed v0.1.20 and v0.1.21 engine contexts and a second exact Kimi prefill command. The [metadata disclosure](docs/contracts/tinfoil-public-builds.md#operator-inputs) includes queue and token counts. The [independent rebuild and release checks](docs/evidence/tinfoil/2026-12-20-v3-engines.md) do not replace complete tagged configuration, verified hardware or existing functional gates.
 
 - [Tinfoil diagnostics](docs/reference/ratings.md#sampling) preserve checked-only failures and identify router CPU policy rejection. [Release discovery](packages/tinfoil/src/v3-artifacts.ts) skips proof lookups for source configs naming another engine image. No profile, approval or trust changes.
 
